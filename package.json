@@ -1,0 +1,51 @@
+{
+  "name": "openapi-to-mcp-ts",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 CLI, ESM library & GitHub Action converting OpenAPI 3.0/3.1 JSON/YAML specs into MCP tools.json, TypeScript Zod schemas, and a Streamable HTTP /mcp handler scaffold with dry_run safety guards.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/openapi-to-mcp-ts#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/openapi-to-mcp-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/openapi-to-mcp-ts/issues"
+  },
+  "bin": {
+    "openapi-to-mcp": "./bin/openapi-to-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "self-test": "node bin/openapi-to-mcp.mjs --self-test",
+    "check": "node --check src/index.mjs && node --check bin/openapi-to-mcp.mjs && node --check test/selftest.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "openapi",
+    "typescript",
+    "zod",
+    "oauth21",
+    "rfc9728",
+    "nodejs",
+    "cli",
+    "github-action"
+  ]
+}

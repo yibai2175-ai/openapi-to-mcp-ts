@@ -1,0 +1,137 @@
+# openapi-to-mcp-ts
+
+Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that converts **OpenAPI 3.0 / 3.1** JSON (and basic YAML) specifications into:
+
+1. **`tools.json`** — MCP `tools/list` definitions with resolved JSON Schemas and inferred safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+2. **`schemas.zod.ts`** — Ready-to-use TypeScript **Zod** schemas, `z.infer` input types, and a typed `mcpToolRegistry`.
+3. **`mcp-handler.mjs`** — Minimal zero-dependency Node 22 **Streamable HTTP (`/mcp`)** handler scaffold with `dry_run` short-circuit previewing, SSRF-safe public `https://` upstream validation, CORS headers, and **RFC 9728** `/.well-known/oauth-protected-resource` + `401 WWW-Authenticate` hooks.
+
+> **Try it live in your browser (zero backend, zero install):**  
+> **[OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/)** — paste any OpenAPI JSON spec or load the Stripe, Notion, and GitHub presets directly in your browser.
+
+---
+
+## Features
+
+- **Zero npm dependencies** — built strictly on Node 22 standard library modules (`node:fs`, `node:http`, `node:path`, `node:url`).
+- **OpenAPI 3.0 / 3.1 JSON + basic YAML** — handles nested mappings, sequences, inline flow objects/arrays, block scalars (`|` / `>`), comments, booleans, numbers, and quotes.
+- **Cycle-safe `$ref` & `allOf` resolver** — dereferences local `#/components/schemas/*` pointers, merges `allOf` properties and `required` lists, and breaks self-referential or mutually recursive cycles without crashing.
+- **MCP safety annotation inference** — automatically infers `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` from HTTP verbs and operation intent (`cancel`, `refund`, `archive`, `delete`, `revoke`, etc.).
+- **Optional `--dry-run-guard`** — injects an optional `dry_run: boolean` (default `true`) parameter onto mutating operations only, leaving read-only `GET`/`HEAD` tools untouched.
+- **GitHub Action ready** — drop [`action.yml`](action.yml) into CI to regenerate schemas on every OpenAPI change and post a summary to `$GITHUB_STEP_SUMMARY`.
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/yibai2175-ai/openapi-to-mcp-ts
+cd openapi-to-mcp-ts
+
+# Run built-in self-test & full verification suite
+node bin/openapi-to-mcp.mjs --self-test
+node test/selftest.mjs
+
+# Convert the Stripe Billing fixture with dry_run guards on mutating tools
+node bin/openapi-to-mcp.mjs examples/stripe-billing.json --dry-run-guard --out-dir ./mcp-out
+
+# Stream TypeScript Zod schemas straight to stdout
+node bin/openapi-to-mcp.mjs examples/github-ops.json --dry-run-guard --format zod > schemas.zod.ts
+
+# Read from stdin and emit a JSON conversion summary
+cat examples/notion-docs.json | node bin/openapi-to-mcp.mjs - --dry-run-guard --json
+```
+
+### Included Fixtures
+
+| Fixture | OpenAPI | Operations | Highlights |
+| :--- | :--- | :--- | :--- |
+| [`examples/stripe-billing.json`](examples/stripe-billing.json) | `3.1.0` | `5` (`2` read-only, `3` mutating, `2` destructive) | `allOf` + nested `$ref` (`Address`), regex pattern, enums, `cancelSubscription`, `createRefund` |
+| [`examples/notion-docs.json`](examples/notion-docs.json) | `3.0.3` | `5` (`1` read-only, `4` mutating, `1` destructive) | `allOf` + `uuid` format, array item `$ref` (`BlockInput`), `archivePage` |
+| [`examples/github-ops.json`](examples/github-ops.json) | `3.1.0` | `5` (`2` read-only, `3` mutating, `1` destructive) | `PUT` idempotent `mergePullRequest`, `DELETE` `deleteBranch`, nullable integer fields |
+
+---
+
+## Library Usage (ESM)
+
+```js
+import fs from 'node:fs';
+import { convertOpenApiToMcp } from './src/index.mjs';
+
+const spec = fs.readFileSync('examples/stripe-billing.json', 'utf8');
+const { tools, toolsJson, zodTs, mcpHandlerMjs, stats, warnings } = convertOpenApiToMcp(spec, {
+  dryRunGuard: true,
+  serverName: 'stripe-billing-mcp',
+});
+
+console.log(stats);
+// { totalOperations: 5, exportedTools: 5, readOnlyCount: 2, mutatingCount: 3, destructiveCount: 2, dryRunGuardedCount: 3 }
+```
+
+### CLI Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--out-dir <dir>` | Write `tools.json`, `schemas.zod.ts`, and `mcp-handler.mjs` into `<dir>` |
+| `--format <mode>` | Output to stdout: `all`, `tools`, `zod`, `handler`, or `summary` |
+| `--dry-run-guard` | Inject optional `dry_run: boolean` (default `true`) on mutating operations |
+| `--server-name <name>` | Override MCP server name |
+| `--base-url <url>` | Override upstream HTTPS base URL |
+| `--include-deprecated` | Include operations marked `deprecated: true` |
+| `--json` | Emit structured conversion summary JSON |
+| `--self-test` | Run deterministic built-in self-test |
+
+---
+
+## GitHub Action Usage
+
+```yaml
+name: Generate MCP Schemas
+on:
+  push:
+    paths: ['openapi.json', 'openapi.yaml']
+
+jobs:
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: yibai2175-ai/openapi-to-mcp-ts@v1.0.0
+        with:
+          spec: openapi.json
+          out-dir: mcp-out
+          dry-run-guard: 'true'
+```
+
+Outputs: `tools-count`, `read-only-count`, `mutating-count`, `destructive-count`, `dry-run-guarded-count`, `warnings-count`, `tools-json`, `zod-ts`, and `mcp-handler`.
+
+---
+
+## Run the Generated Scaffold
+
+```bash
+PORT=8787 UPSTREAM_BASE_URL=https://api.stripe.com node mcp-out/mcp-handler.mjs
+```
+
+Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable strict RFC 9728 `401 WWW-Authenticate: Bearer resource_metadata="..."` enforcement. To wire live upstream calls, pass `executeLive: true` and `upstreamApiToken` into `createMcpHandler()`.
+
+---
+
+## Need Production OAuth 2.1 + Cloudflare Workers Templates?
+
+- **Free Browser Tool:** [OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) (plus 8 more free tools at [yibai2175-ai.github.io/tools/](https://yibai2175-ai.github.io/tools/))
+- **Pack 06 `v4.0` — 16 Production MCP & OAuth 2.1 Server Templates (48 Tools):** Full Node 22 + Cloudflare Worker `worker.ts` + `wrangler.toml` + PKCE `S256` + RFC 9728 kits for Stripe, Notion, GitHub, Shopify, Postgres, Slack, Linear, HubSpot, Airtable, Jira, Zendesk, Supabase, Google Calendar, Salesforce, Discord & Sentry — **[Get Pack 06 v4.0 for `$19` w/ `MCP19`](https://yibai4.gumroad.com/l/wzhtph)** (reg. `$29`).
+- **48h Done-For-You Migration Sprint:** Need 1 retired Custom GPT, Gemini Gem, or internal OpenAPI spec migrated into a verified OAuth 2.1 Remote MCP Server + `SKILL.md` in 48 hours? — **[Book the `$149` 48h Sprint](https://yibai4.gumroad.com/l/tzjabr)**.
+
+### Companion MIT Repositories
+
+- [`actionbridge-mcp`](https://github.com/yibai2175-ai/actionbridge-mcp) — Live 6-tool `/mcp` workbench & RFC 9728 linter
+- [`custom-gpt-to-skill-md`](https://github.com/yibai2175-ai/custom-gpt-to-skill-md) — Custom GPT / Gemini Gem → `SKILL.md`, `CLAUDE.md` & Cursor `.mdc` CLI
+- [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) — RFC 9728 & OAuth 2.1 Remote MCP compliance probe CLI & GitHub Action
+- [`mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter) — Zero-dependency OAuth 2.1 PKCE `S256` MCP server starter (Node 22 & CF Workers)
+
+---
+
+## License
+
+[MIT](LICENSE) — Built by **ActionBridge Labs × Yibai Studio** (`yibai2175@gmail.com`).

@@ -1,0 +1,163 @@
+name: 'OpenAPI to MCP TypeScript Generator'
+description: 'Convert an OpenAPI 3.0/3.1 JSON or YAML spec into MCP tools.json, TypeScript Zod schemas, and a Streamable HTTP /mcp handler scaffold.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'layers'
+  color: 'blue'
+
+inputs:
+  spec:
+    description: 'Path to OpenAPI 3.0/3.1 JSON or YAML specification file'
+    required: true
+  out-dir:
+    description: 'Directory to write tools.json, schemas.zod.ts, and mcp-handler.mjs'
+    required: false
+    default: 'mcp-out'
+  dry-run-guard:
+    description: 'Inject optional dry_run boolean guard on mutating operations ("true" or "false")'
+    required: false
+    default: 'true'
+  server-name:
+    description: 'Override MCP server name'
+    required: false
+    default: ''
+  base-url:
+    description: 'Override upstream API base URL'
+    required: false
+    default: ''
+  include-deprecated:
+    description: 'Include operations marked deprecated: true'
+    required: false
+    default: 'false'
+  fail-on-warning:
+    description: 'Fail the workflow step if conversion emits warnings'
+    required: false
+    default: 'false'
+  node-version:
+    description: 'Node.js version to execute the zero-dependency generator'
+    required: false
+    default: '22'
+
+outputs:
+  tools-count:
+    description: 'Total number of MCP tools generated'
+    value: ${{ steps.generate.outputs.tools-count }}
+  read-only-count:
+    description: 'Number of read-only MCP tools'
+    value: ${{ steps.generate.outputs.read-only-count }}
+  mutating-count:
+    description: 'Number of mutating MCP tools'
+    value: ${{ steps.generate.outputs.mutating-count }}
+  destructive-count:
+    description: 'Number of destructive MCP tools'
+    value: ${{ steps.generate.outputs.destructive-count }}
+  dry-run-guarded-count:
+    description: 'Number of tools injected with dry_run safety guard'
+    value: ${{ steps.generate.outputs.dry-run-guarded-count }}
+  warnings-count:
+    description: 'Number of non-fatal warnings emitted during conversion'
+    value: ${{ steps.generate.outputs.warnings-count }}
+  tools-json:
+    description: 'Path to generated tools.json'
+    value: ${{ steps.generate.outputs.tools-json }}
+  zod-ts:
+    description: 'Path to generated schemas.zod.ts'
+    value: ${{ steps.generate.outputs.zod-ts }}
+  mcp-handler:
+    description: 'Path to generated mcp-handler.mjs'
+    value: ${{ steps.generate.outputs.mcp-handler }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Generate MCP Artifacts
+      id: generate
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_DRY_RUN_GUARD: ${{ inputs.dry-run-guard }}
+        INPUT_SERVER_NAME: ${{ inputs.server-name }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_INCLUDE_DEPRECATED: ${{ inputs.include-deprecated }}
+        INPUT_FAIL_ON_WARNING: ${{ inputs.fail-on-warning }}
+      run: |
+        set -euo pipefail
+
+        ARGS=("$INPUT_SPEC" "--out-dir" "$INPUT_OUT_DIR" "--json")
+        if [ "$INPUT_DRY_RUN_GUARD" = "true" ]; then
+          ARGS+=("--dry-run-guard")
+        fi
+        if [ -n "$INPUT_SERVER_NAME" ]; then
+          ARGS+=("--server-name" "$INPUT_SERVER_NAME")
+        fi
+        if [ -n "$INPUT_BASE_URL" ]; then
+          ARGS+=("--base-url" "$INPUT_BASE_URL")
+        fi
+        if [ "$INPUT_INCLUDE_DEPRECATED" = "true" ]; then
+          ARGS+=("--include-deprecated")
+        fi
+
+        REPORT="$(node "${ACTION_PATH}/bin/openapi-to-mcp.mjs" "${ARGS[@]}")"
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const report = JSON.parse(process.argv[1]);
+          const outDir = process.env.INPUT_OUT_DIR;
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          const failOnWarning = process.env.INPUT_FAIL_ON_WARNING === "true";
+
+          const s = report.stats;
+          const wCount = report.warnings.length;
+          const files = {
+            toolsJson: path.join(outDir, "tools.json"),
+            zodTs: path.join(outDir, "schemas.zod.ts"),
+            mcpHandler: path.join(outDir, "mcp-handler.mjs"),
+          };
+
+          if (outputPath) {
+            const lines = [
+              `tools-count=${s.exportedTools}`,
+              `read-only-count=${s.readOnlyCount}`,
+              `mutating-count=${s.mutatingCount}`,
+              `destructive-count=${s.destructiveCount}`,
+              `dry-run-guarded-count=${s.dryRunGuardedCount}`,
+              `warnings-count=${wCount}`,
+              `tools-json=${files.toolsJson}`,
+              `zod-ts=${files.zodTs}`,
+              `mcp-handler=${files.mcpHandler}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+
+          const md = [
+            "### OpenAPI to MCP Conversion Summary",
+            "",
+            `- **Source Spec:** \`${report.info.title}\` (OpenAPI ${report.info.openapiVersion}, ${report.info.sourceFormat.toUpperCase()})`,
+            `- **Exported Tools:** **${s.exportedTools}** (${s.readOnlyCount} read-only, ${s.mutatingCount} mutating, ${s.destructiveCount} destructive)`,
+            `- **\`dry_run\` Guarded:** **${s.dryRunGuardedCount}**`,
+            `- **Warnings:** **${wCount}**`,
+            `- **Outputs:** \`${files.toolsJson}\`, \`${files.zodTs}\`, \`${files.mcpHandler}\``,
+            "",
+          ].join("\n");
+
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          } else {
+            process.stdout.write(md + "\n");
+          }
+
+          if (failOnWarning && wCount > 0) {
+            process.stderr.write(`Failing due to ${wCount} conversion warning(s).\n`);
+            process.exit(1);
+          }
+        ' "$REPORT"

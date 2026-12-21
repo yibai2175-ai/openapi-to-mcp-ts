@@ -1,0 +1,8 @@
+node_modules/
+mcp-out/
+*.log
+.DS_Store
+.env
+.env.*
+coverage/
+tmp/
