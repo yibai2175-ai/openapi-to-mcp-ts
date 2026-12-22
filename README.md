@@ -10,7 +10,7 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that convert
 3. **`mcp-handler.mjs`** — Minimal zero-dependency Node 22 **Streamable HTTP (`/mcp`)** handler scaffold with `dry_run` short-circuit previewing, SSRF-safe public `https://` upstream validation, CORS headers, and **RFC 9728** `/.well-known/oauth-protected-resource` + `401 WWW-Authenticate` hooks.
 
 > **Try it live in your browser (zero backend, zero install):**  
-> **[OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/)** — paste any OpenAPI JSON spec or load the Stripe, Notion, and GitHub presets directly in your browser.
+> **[OpenAPI 3.x → MCP & Zod Previewer (EN)](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/)** · **[JP](https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/)** — paste any OpenAPI JSON spec or load the Stripe, Notion, and GitHub presets directly in your browser.
 
 ---
 
@@ -46,11 +46,40 @@ node test/selftest.mjs
 # Convert the Stripe Billing fixture with dry_run guards on mutating tools
 node bin/openapi-to-mcp.mjs examples/stripe-billing.json --dry-run-guard --out-dir ./mcp-out
 
+# Emit a GitHub PR-comment Markdown tool-inventory summary (with shields.io badge)
+node bin/openapi-to-mcp.mjs examples/stripe-billing.json --dry-run-guard --markdown
+
 # Stream TypeScript Zod schemas straight to stdout
 node bin/openapi-to-mcp.mjs examples/github-ops.json --dry-run-guard --format zod > schemas.zod.ts
 
 # Read from stdin and emit a JSON conversion summary
 cat examples/notion-docs.json | node bin/openapi-to-mcp.mjs - --dry-run-guard --json
+```
+
+### Verbatim `--markdown` Output Example
+
+Command: `node bin/openapi-to-mcp.mjs examples/stripe-billing.json --dry-run-guard --markdown`
+
+```markdown
+## OpenAPI to MCP — Tool Inventory Summary
+
+![OpenAPI to MCP PASS](https://img.shields.io/badge/OpenAPI%20to%20MCP-5%20tools%20%7C%20PASS-brightgreen)
+
+- **Spec:** `Stripe Billing API (MCP Fixture)` (OpenAPI `3.1.0`, `JSON`)
+- **Server:** `stripe-billing-api-mcp-fixture` v`2026-06-01`
+- **Base URL:** `https://api.stripe.com`
+- **Tools:** 5 exported (`2` read-only, `3` mutating, `2` destructive, `3` `dry_run` guarded)
+- **Warnings:** 0
+
+| Tool | Method | Path | `readOnlyHint` | `destructiveHint` | Params |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| `list_customers` | `GET` | `/v1/customers` | `true` | `false` | 2 |
+| `create_customer` | `POST` | `/v1/customers` | `false` | `false` | 6 |
+| `get_invoice` | `GET` | `/v1/invoices/{invoiceId}` | `true` | `false` | 1 |
+| `cancel_subscription` | `DELETE` | `/v1/subscriptions/{subscriptionId}` | `false` | `true` | 2 |
+| `create_refund` | `POST` | `/v1/refunds` | `false` | `true` | 4 |
+
+> Generated with [openapi-to-mcp-ts](https://github.com/yibai2175-ai/openapi-to-mcp-ts) · Browser previewer: [EN](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) · [JP](https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/)
 ```
 
 ### Included Fixtures
@@ -67,16 +96,17 @@ cat examples/notion-docs.json | node bin/openapi-to-mcp.mjs - --dry-run-guard --
 
 ```js
 import fs from 'node:fs';
-import { convertOpenApiToMcp } from './src/index.mjs';
+import { convertOpenApiToMcp, formatToolInventoryMarkdown } from './src/index.mjs';
 
 const spec = fs.readFileSync('examples/stripe-billing.json', 'utf8');
-const { tools, toolsJson, zodTs, mcpHandlerMjs, stats, warnings } = convertOpenApiToMcp(spec, {
+const result = convertOpenApiToMcp(spec, {
   dryRunGuard: true,
   serverName: 'stripe-billing-mcp',
 });
 
-console.log(stats);
+console.log(result.stats);
 // { totalOperations: 5, exportedTools: 5, readOnlyCount: 2, mutatingCount: 3, destructiveCount: 2, dryRunGuardedCount: 3 }
+console.log(formatToolInventoryMarkdown(result));
 ```
 
 ### CLI Options
@@ -84,12 +114,13 @@ console.log(stats);
 | Flag | Description |
 | :--- | :--- |
 | `--out-dir <dir>` | Write `tools.json`, `schemas.zod.ts`, and `mcp-handler.mjs` into `<dir>` |
-| `--format <mode>` | Output to stdout: `all`, `tools`, `zod`, `handler`, or `summary` |
+| `--format <mode>` | Output to stdout: `all`, `tools`, `zod`, `handler`, `summary`, or `markdown` |
 | `--dry-run-guard` | Inject optional `dry_run: boolean` (default `true`) on mutating operations |
 | `--server-name <name>` | Override MCP server name |
 | `--base-url <url>` | Override upstream HTTPS base URL |
 | `--include-deprecated` | Include operations marked `deprecated: true` |
 | `--json` | Emit structured conversion summary JSON |
+| `--markdown`, `--md` | Emit GitHub PR-comment Markdown tool inventory (shields.io badge + tool table) |
 | `--self-test` | Run deterministic built-in self-test |
 
 ---
@@ -130,7 +161,7 @@ Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable 
 
 ## Need Production OAuth 2.1 + Cloudflare Workers Templates?
 
-- **Free Browser Tool:** [OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) (part of 19 free browser tools at [yibai2175-ai.github.io/tools/](https://yibai2175-ai.github.io/tools/))
+- **Free Browser Tool:** [OpenAPI 3.x → MCP & Zod Previewer (EN)](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) · [JP](https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/) (part of 19 free browser tools at [yibai2175-ai.github.io/tools/](https://yibai2175-ai.github.io/tools/))
 - **Pack 06 `v6.0` — 22 Production MCP & OAuth 2.1 Server Templates (66 Tools):** Full Node 22 + Cloudflare Worker `worker.ts` + `wrangler.toml` + PKCE `S256` + RFC 9728 kits (incl. Stripe, Notion, GitHub, Shopify, Postgres, Slack, Linear, HubSpot, Airtable, Jira, Zendesk, Supabase & more) — **[Get Pack 06 v6.0 for `$19` w/ `MCP19`](https://yibai4.gumroad.com/l/wzhtph)** (reg. `$29`).
 - **48h Done-For-You Migration Sprint:** Need 1 retired Custom GPT, Gemini Gem, or internal OpenAPI spec migrated into a verified OAuth 2.1 Remote MCP Server + `SKILL.md` in 48 hours? — **[Book the `$149` 48h Sprint](https://yibai4.gumroad.com/l/tzjabr)**.
 

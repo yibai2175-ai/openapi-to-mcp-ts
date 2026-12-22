@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   convertOpenApiToMcp,
+  formatToolInventoryMarkdown,
   parseSimpleYaml,
   sanitizeToolName,
   runSelfTest,
@@ -293,6 +294,96 @@ await test('12. CLI subprocess --self-test, --version, --out-dir, --json & stdin
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+await test('13. formatToolInventoryMarkdown emits shields.io badge and full tool table for all sample specs', () => {
+  const cases = [
+    { file: 'stripe-billing.json', count: 5, mustInclude: ['`list_customers`', '`cancel_subscription`', '`create_refund`', '`GET`', '`POST`', '`DELETE`'] },
+    { file: 'notion-docs.json', count: 5, mustInclude: ['`create_page`', '`archive_page`', '`PATCH`'] },
+    { file: 'github-ops.json', count: 5, mustInclude: ['`merge_pull_request`', '`delete_branch`', '`PUT`', '`DELETE`'] },
+  ];
+
+  for (const c of cases) {
+    const raw = fs.readFileSync(path.join(EXAMPLES, c.file), 'utf8');
+    // Without --dry-run-guard, destructive tools trigger WARN badge
+    const unguarded = convertOpenApiToMcp(raw, { dryRunGuard: false });
+    const warnMd = formatToolInventoryMarkdown(unguarded);
+    assert.match(warnMd, /## OpenAPI to MCP — Tool Inventory Summary/);
+    assert.match(warnMd, new RegExp(`img\\.shields\\.io/badge/OpenAPI%20to%20MCP-${c.count}%20tools%20%7C%20WARN-yellow`));
+    assert.match(warnMd, /\| Tool \| Method \| Path \| `readOnlyHint` \| `destructiveHint` \| Params \|/);
+    assert.ok(warnMd.includes('https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/'));
+    assert.ok(warnMd.includes('https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/'));
+    for (const token of c.mustInclude) {
+      assert.ok(warnMd.includes(token), `${c.file} markdown missing ${token}`);
+    }
+
+    // With --dry-run-guard, destructive tools are guarded -> PASS badge
+    const guarded = convertOpenApiToMcp(raw, { dryRunGuard: true });
+    const passMd = formatToolInventoryMarkdown(guarded);
+    assert.match(passMd, new RegExp(`img\\.shields\\.io/badge/OpenAPI%20to%20MCP-${c.count}%20tools%20%7C%20PASS-brightgreen`));
+    // Ensure parameter counts match inputSchema.properties key counts
+    for (const tool of guarded.tools) {
+      const paramCount = Object.keys(tool.inputSchema.properties).length;
+      const rowRe = new RegExp(`\\| \`${tool.name}\` \\| \`${tool._meta.httpMethod}\` \\| .* \\| \`${tool.annotations.readOnlyHint}\` \\| \`${tool.annotations.destructiveHint}\` \\| ${paramCount} \\|`);
+      assert.match(passMd, rowRe, `${c.file} row mismatch for ${tool.name}`);
+    }
+  }
+});
+
+await test('14. CLI --markdown, --md, and --format markdown work for files, stdin, and YAML specs', () => {
+  const stripeMd = execFileSync(
+    process.execPath,
+    [BIN, path.join(EXAMPLES, 'stripe-billing.json'), '--dry-run-guard', '--markdown'],
+    { encoding: 'utf8' }
+  );
+  assert.match(stripeMd, /OpenAPI%20to%20MCP-5%20tools%20%7C%20PASS-brightgreen/);
+  assert.ok(stripeMd.includes('`create_refund`'));
+
+  const notionMd = execFileSync(
+    process.execPath,
+    [BIN, path.join(EXAMPLES, 'notion-docs.json'), '--dry-run-guard', '--md'],
+    { encoding: 'utf8' }
+  );
+  assert.match(notionMd, /OpenAPI%20to%20MCP-5%20tools%20%7C%20PASS-brightgreen/);
+  assert.ok(notionMd.includes('`archive_page`'));
+
+  const githubRaw = fs.readFileSync(path.join(EXAMPLES, 'github-ops.json'), 'utf8');
+  const githubMd = execFileSync(
+    process.execPath,
+    [BIN, '-', '--dry-run-guard', '--format', 'markdown'],
+    { input: githubRaw, encoding: 'utf8' }
+  );
+  assert.match(githubMd, /OpenAPI%20to%20MCP-5%20tools%20%7C%20PASS-brightgreen/);
+  assert.ok(githubMd.includes('`delete_branch`'));
+
+  const yaml = `
+openapi: "3.0.3"
+info:
+  title: Ping API
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      operationId: getPing
+      summary: Ping endpoint
+`;
+  const yamlMd = execFileSync(process.execPath, [BIN, '-', '--markdown'], {
+    input: yaml,
+    encoding: 'utf8',
+  });
+  assert.match(yamlMd, /OpenAPI%20to%20MCP-1%20tools%20%7C%20PASS-brightgreen/);
+  assert.ok(yamlMd.includes('`get_ping`'));
+  assert.ok(yamlMd.includes('`YAML`'));
+});
+
+await test('15. formatToolInventoryMarkdown handles empty specs with WARN badge and warnings section', () => {
+  const emptySpec = { openapi: '3.1.0', info: { title: 'Empty API', version: '0.1.0' }, paths: {} };
+  const out = convertOpenApiToMcp(emptySpec);
+  const md = formatToolInventoryMarkdown(out);
+  assert.match(md, /OpenAPI%20to%20MCP-0%20tools%20%7C%20WARN-yellow/);
+  assert.ok(md.includes('| *(none)* | - | - | - | - | 0 |'));
+  assert.ok(md.includes('### Warnings'));
+  assert.ok(md.includes('No paths found in OpenAPI specification.'));
 });
 
 console.log(`\nTest summary: ${passed} passed, ${failed} failed`);

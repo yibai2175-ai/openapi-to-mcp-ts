@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { convertOpenApiToMcp, runSelfTest } from '../src/index.mjs';
+import { convertOpenApiToMcp, formatToolInventoryMarkdown, runSelfTest } from '../src/index.mjs';
 
 const VERSION = '1.0.0';
 
@@ -21,18 +21,20 @@ Usage:
 
 Options:
   --out-dir <dir>        Write tools.json, schemas.zod.ts, and mcp-handler.mjs to <dir>
-  --format <mode>        Output mode: all | tools | zod | handler | summary (default: all)
+  --format <mode>        Output mode: all | tools | zod | handler | summary | markdown (default: all)
   --dry-run-guard        Inject optional dry_run: boolean guard on mutating operations
   --server-name <name>   Override MCP server name
   --base-url <url>       Override upstream API base URL
   --include-deprecated   Include operations marked deprecated: true
   --json                 Print structured conversion report JSON to stdout
+  --markdown, --md       Print GitHub PR-comment Markdown tool inventory (with shields.io badge)
   --self-test            Run built-in deterministic verification suite
   -v, --version          Print version and exit
   -h, --help             Print this help message and exit
 
 Examples:
   openapi-to-mcp examples/stripe-billing.json --dry-run-guard --out-dir ./mcp-out
+  openapi-to-mcp examples/stripe-billing.json --dry-run-guard --markdown
   openapi-to-mcp spec.yaml --format zod > schemas.zod.ts
   cat spec.json | openapi-to-mcp - --dry-run-guard --json
 `);
@@ -48,6 +50,7 @@ function parseArgs(argv) {
     baseUrl: undefined,
     includeDeprecated: false,
     json: false,
+    markdown: false,
     selfTest: false,
     help: false,
     version: false,
@@ -61,6 +64,7 @@ function parseArgs(argv) {
     else if (arg === '--dry-run-guard') opts.dryRunGuard = true;
     else if (arg === '--include-deprecated') opts.includeDeprecated = true;
     else if (arg === '--json') opts.json = true;
+    else if (arg === '--markdown' || arg === '--md') opts.markdown = true;
     else if (arg === '--out-dir') opts.outDir = argv[++i];
     else if (arg === '--format') opts.format = argv[++i] || 'all';
     else if (arg === '--server-name') opts.serverName = argv[++i];
@@ -147,6 +151,11 @@ function main() {
       writtenTo: opts.outDir ? path.resolve(opts.outDir) : null,
       files: opts.outDir ? ['tools.json', 'schemas.zod.ts', 'mcp-handler.mjs'] : [],
     }, null, 2) + '\n');
+    return;
+  }
+
+  if (opts.markdown || opts.format === 'markdown' || opts.format === 'md') {
+    process.stdout.write(formatToolInventoryMarkdown(result) + '\n');
     return;
   }
 

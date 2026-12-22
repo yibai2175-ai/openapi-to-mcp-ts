@@ -1256,6 +1256,79 @@ export function convertOpenApiToMcp(specInput, options = {}) {
 }
 
 /**
+ * Format a conversion result as a GitHub PR-comment Markdown tool-inventory summary.
+ */
+export function formatToolInventoryMarkdown(result) {
+  const info = result.info || {};
+  const stats = result.stats || {};
+  const tools = Array.isArray(result.tools) ? result.tools : [];
+  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+
+  const exportedTools = stats.exportedTools ?? tools.length;
+  const destructiveCount = stats.destructiveCount ?? 0;
+  const dryRunGuardedCount = stats.dryRunGuardedCount ?? 0;
+  const status = exportedTools === 0 || (destructiveCount > 0 && dryRunGuardedCount < destructiveCount)
+    ? 'WARN'
+    : 'PASS';
+  const badgeColor = status === 'PASS' ? 'brightgreen' : 'yellow';
+  const badgeMessage = encodeURIComponent(`${exportedTools} tools | ${status}`);
+  const badgeUrl = `https://img.shields.io/badge/OpenAPI%20to%20MCP-${badgeMessage}-${badgeColor}`;
+  const esc = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+
+  const lines = [
+    '## OpenAPI to MCP — Tool Inventory Summary',
+    '',
+    `![OpenAPI to MCP ${status}](${badgeUrl})`,
+    '',
+    `- **Spec:** \`${esc(info.title || 'OpenAPI MCP Server')}\` (OpenAPI \`${esc(info.openapiVersion || '3.0.0')}\`, \`${esc(String(info.sourceFormat || 'json').toUpperCase())}\`)`,
+    `- **Server:** \`${esc(info.serverName || 'openapi-mcp-server')}\` v\`${esc(info.version || '1.0.0')}\``,
+  ];
+
+  if (info.baseUrl) {
+    lines.push(`- **Base URL:** \`${esc(info.baseUrl)}\``);
+  }
+
+  lines.push(
+    `- **Tools:** ${exportedTools} exported (\`${stats.readOnlyCount ?? 0}\` read-only, \`${stats.mutatingCount ?? 0}\` mutating, \`${destructiveCount}\` destructive, \`${dryRunGuardedCount}\` \`dry_run\` guarded)`,
+    `- **Warnings:** ${warnings.length}`,
+    '',
+    '| Tool | Method | Path | `readOnlyHint` | `destructiveHint` | Params |',
+    '| :--- | :---: | :--- | :---: | :---: | :---: |',
+  );
+
+  for (const tool of tools) {
+    const method = tool._meta?.httpMethod || '-';
+    const routePath = tool._meta?.path || '-';
+    const readOnly = Boolean(tool.annotations?.readOnlyHint);
+    const destructive = Boolean(tool.annotations?.destructiveHint);
+    const paramCount = tool.inputSchema?.properties && typeof tool.inputSchema.properties === 'object'
+      ? Object.keys(tool.inputSchema.properties).length
+      : 0;
+    lines.push(
+      `| \`${esc(tool.name)}\` | \`${esc(method)}\` | \`${esc(routePath)}\` | \`${readOnly}\` | \`${destructive}\` | ${paramCount} |`,
+    );
+  }
+
+  if (tools.length === 0) {
+    lines.push('| *(none)* | - | - | - | - | 0 |');
+  }
+
+  if (warnings.length > 0) {
+    lines.push('', '### Warnings', '');
+    for (const warning of warnings) {
+      lines.push(`- ${esc(warning)}`);
+    }
+  }
+
+  lines.push(
+    '',
+    '> Generated with [openapi-to-mcp-ts](https://github.com/yibai2175-ai/openapi-to-mcp-ts) · Browser previewer: [EN](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) · [JP](https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/)',
+  );
+
+  return lines.join('\n');
+}
+
+/**
  * Built-in deterministic self-test suite.
  */
 export function runSelfTest() {
