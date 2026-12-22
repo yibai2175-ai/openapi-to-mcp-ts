@@ -1,5 +1,8 @@
 # openapi-to-mcp-ts
 
+[![CI](https://github.com/yibai2175-ai/openapi-to-mcp-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/yibai2175-ai/openapi-to-mcp-ts/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that converts **OpenAPI 3.0 / 3.1** JSON (and basic YAML) specifications into:
 
 1. **`tools.json`** — MCP `tools/list` definitions with resolved JSON Schemas and inferred safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
@@ -8,6 +11,14 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that convert
 
 > **Try it live in your browser (zero backend, zero install):**  
 > **[OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/)** — paste any OpenAPI JSON spec or load the Stripe, Notion, and GitHub presets directly in your browser.
+
+---
+
+## Visual Preview & Case Study
+
+![Zero-Dependency OpenAPI 3.1 to Zod/TypeScript MCP Server & RFC 9728 PKCE S256](https://yibai2175-ai.github.io/assets/devto/fig_5333148.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
 
 ---
 
