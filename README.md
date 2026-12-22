@@ -119,13 +119,13 @@ Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable 
 
 ## Need Production OAuth 2.1 + Cloudflare Workers Templates?
 
-- **Free Browser Tool:** [OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) (plus 8 more free tools at [yibai2175-ai.github.io/tools/](https://yibai2175-ai.github.io/tools/))
-- **Pack 06 `v4.0` — 16 Production MCP & OAuth 2.1 Server Templates (48 Tools):** Full Node 22 + Cloudflare Worker `worker.ts` + `wrangler.toml` + PKCE `S256` + RFC 9728 kits for Stripe, Notion, GitHub, Shopify, Postgres, Slack, Linear, HubSpot, Airtable, Jira, Zendesk, Supabase, Google Calendar, Salesforce, Discord & Sentry — **[Get Pack 06 v4.0 for `$19` w/ `MCP19`](https://yibai4.gumroad.com/l/wzhtph)** (reg. `$29`).
+- **Free Browser Tool:** [OpenAPI 3.x → MCP & Zod Previewer](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/) (part of 19 free browser tools at [yibai2175-ai.github.io/tools/](https://yibai2175-ai.github.io/tools/))
+- **Pack 06 `v6.0` — 22 Production MCP & OAuth 2.1 Server Templates (66 Tools):** Full Node 22 + Cloudflare Worker `worker.ts` + `wrangler.toml` + PKCE `S256` + RFC 9728 kits (incl. Stripe, Notion, GitHub, Shopify, Postgres, Slack, Linear, HubSpot, Airtable, Jira, Zendesk, Supabase & more) — **[Get Pack 06 v6.0 for `$19` w/ `MCP19`](https://yibai4.gumroad.com/l/wzhtph)** (reg. `$29`).
 - **48h Done-For-You Migration Sprint:** Need 1 retired Custom GPT, Gemini Gem, or internal OpenAPI spec migrated into a verified OAuth 2.1 Remote MCP Server + `SKILL.md` in 48 hours? — **[Book the `$149` 48h Sprint](https://yibai4.gumroad.com/l/tzjabr)**.
 
 ### Companion MIT Repositories
 
-- [`actionbridge-mcp`](https://github.com/yibai2175-ai/actionbridge-mcp) — Live 6-tool `/mcp` workbench & RFC 9728 linter
+- [`actionbridge-mcp`](https://github.com/yibai2175-ai/actionbridge-mcp) — Live 12-tool `/mcp` workbench (`v2.2.0`), RFC 9728 linter & 24-model `/lab v6.5`
 - [`custom-gpt-to-skill-md`](https://github.com/yibai2175-ai/custom-gpt-to-skill-md) — Custom GPT / Gemini Gem → `SKILL.md`, `CLAUDE.md` & Cursor `.mdc` CLI
 - [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) — RFC 9728 & OAuth 2.1 Remote MCP compliance probe CLI & GitHub Action
 - [`mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter) — Zero-dependency OAuth 2.1 PKCE `S256` MCP server starter (Node 22 & CF Workers)
