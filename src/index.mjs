@@ -16,6 +16,38 @@ const DESTRUCTIVE_VERBS = /\b(delete|remove|destroy|purge|drop|revoke|cancel|voi
 const IDEMPOTENT_VERBS = /\b(get|list|fetch|read|search|find|lookup|check|verify|validate|inspect|audit|set|replace|put|upsert)\b/i;
 
 /**
+ * Exact normative/safety clause regex shared with mcp-schema-diff (549a7cb),
+ * mcp-server-benchmark (55dba02), mcp-token-budget-guard (d0520b5), and
+ * actionbridge-mcp server.js for compression-survival advisory checks.
+ * (Note: mcp-security-audit 896c38f additionally matches standalone must/always/required.)
+ */
+export const NORMATIVE_CLAUSE_RE =
+  /\b(?:must not|mustn't|do not|don't|never|only when|requires?\s+(?:explicit\s+(?:user\s+)?|user\s+)?(?:approval|confirm(?:ation)?|consent|auth(?:orization|entication)?)|rate[- ]limit(?:ed|ing|s)?|destructive|irreversible|read[- ]only|delete[sd]?|overwrite[sd]?|forbidden|prohibited)\b/gi;
+
+/**
+ * Detect normative/safety clauses buried past char 160-180 (40% of length) in
+ * verbose tool descriptions (>=320 chars), matching sibling repo parity.
+ */
+export function detectBuriedNormativeConstraints(description) {
+  if (typeof description !== 'string' || description.length < 320) {
+    return { totalCount: 0, buryCutoff: 0, buried: [] };
+  }
+  const matches = [...description.matchAll(NORMATIVE_CLAUSE_RE)];
+  if (matches.length === 0) {
+    return { totalCount: 0, buryCutoff: 0, buried: [] };
+  }
+  const buryCutoff = Math.min(180, Math.max(160, Math.floor(description.length * 0.4)));
+  const buried = matches
+    .filter((m) => (m.index ?? 0) >= buryCutoff)
+    .map((m) => ({
+      clause: m[0].toLowerCase(),
+      index: m.index ?? buryCutoff,
+      percent: Math.round(((m.index ?? buryCutoff) / description.length) * 100),
+    }));
+  return { totalCount: matches.length, buryCutoff, buried };
+}
+
+/**
  * Strip inline YAML comments outside single/double quotes.
  */
 function stripYamlComment(line) {
@@ -758,6 +790,8 @@ function generateMcpHandlerMjs(info, tools) {
  *
  * Includes:
  *   - Streamable HTTP JSON-RPC 2.0 (/mcp): initialize, notifications/initialized, ping, tools/list, tools/call
+ *   - Relative 308 Permanent Redirect for trailing-slash /mcp/ (preserves method & HTTPS scheme)
+ *   - CORS with Access-Control-Expose-Headers: Mcp-Session-Id, WWW-Authenticate and optional ALLOWED_ORIGINS allowlist
  *   - RFC 9728 Protected Resource Metadata (/.well-known/oauth-protected-resource)
  *   - 401 WWW-Authenticate: Bearer resource_metadata=... hook when REQUIRED_BEARER_TOKEN is set
  *   - dry_run safety short-circuit for mutating operations
@@ -804,14 +838,39 @@ export function buildUpstreamUrl(baseUrl, pathTemplate, args = {}, pathParamName
   return url.toString();
 }
 
-function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function parseAllowedOrigins(raw) {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(',');
+  return items.map((s) => String(s || '').trim().replace(/\\/+$/, '')).filter(Boolean);
+}
+
+function setCorsHeaders(res, reqOrigin = '', allowedOrigins = []) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id');
+  res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
+
+  const allowAll = allowedOrigins.length === 0 || allowedOrigins.includes('*');
+  if (allowAll) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return true;
+  }
+
+  res.setHeader('Vary', 'Origin');
+  if (!reqOrigin) {
+    return true;
+  }
+  const allowedSet = new Set(allowedOrigins.map((o) => o.toLowerCase()));
+  if (allowedSet.has(reqOrigin.toLowerCase())) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    return true;
+  }
+  return false;
 }
 
 function sendJson(res, status, payload, extraHeaders = {}) {
-  setCorsHeaders(res);
+  if (!res.hasHeader('Access-Control-Expose-Headers')) {
+    setCorsHeaders(res);
+  }
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
   res.end(JSON.stringify(payload));
 }
@@ -981,16 +1040,32 @@ export function createMcpHandler(options = {}) {
   const publicOrigin = options.publicOrigin || process.env.PUBLIC_ORIGIN || 'https://mcp.example.com';
   const authServer = options.authorizationServer || process.env.OAUTH_AUTH_SERVER || 'https://auth.example.com';
   const requiredToken = options.requiredBearerToken || process.env.REQUIRED_BEARER_TOKEN || '';
+  const allowedOrigins = parseAllowedOrigins(
+    options.allowedOrigins !== undefined ? options.allowedOrigins : process.env.ALLOWED_ORIGINS
+  );
 
   return async function handleRequest(req, res) {
+    const reqOrigin = typeof req.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+    const corsAllowed = setCorsHeaders(res, reqOrigin, allowedOrigins);
+    if (!corsAllowed) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'origin_not_allowed' }));
+      return;
+    }
+
     if (req.method === 'OPTIONS') {
-      setCorsHeaders(res);
       res.writeHead(204);
       res.end();
       return;
     }
 
     const reqUrl = new URL(req.url || '/', publicOrigin);
+
+    if (reqUrl.pathname === '/mcp/') {
+      res.writeHead(308, { Location: \`/mcp\${reqUrl.search}\` });
+      res.end();
+      return;
+    }
 
     if (req.method === 'GET' && reqUrl.pathname === '/.well-known/oauth-protected-resource') {
       sendJson(res, 200, {
@@ -1036,7 +1111,6 @@ export function createMcpHandler(options = {}) {
       }
       const result = await dispatchJsonRpc(body, options);
       if (result.body === null) {
-        setCorsHeaders(res);
         res.writeHead(result.status);
         res.end();
         return;
@@ -1065,6 +1139,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
 export function convertOpenApiToMcp(specInput, options = {}) {
   const { spec, sourceFormat } = parseSpec(specInput);
   const warnings = [];
+  const advisories = [];
   const dryRunGuard = Boolean(options.dryRunGuard);
   const includeDeprecated = Boolean(options.includeDeprecated);
 
@@ -1204,6 +1279,27 @@ export function convertOpenApiToMcp(specInput, options = {}) {
       const rawDesc = op.summary || op.description || `${method.toUpperCase()} ${pathStr}`;
       const description = String(rawDesc).replace(/\s+/g, ' ').trim();
 
+      const buriedInfo = detectBuriedNormativeConstraints(description);
+      if (buriedInfo.buried.length > 0) {
+        const first = buriedInfo.buried[0];
+        const clauses = [...new Set(buriedInfo.buried.map((b) => b.clause))];
+        const samples = clauses.slice(0, 4).join(', ');
+        advisories.push({
+          id: 'BURIED_NORMATIVE_CONSTRAINT',
+          severity: 'medium',
+          tool: name,
+          path: `${name}.description`,
+          buryCutoff: buriedInfo.buryCutoff,
+          firstBuriedIdx: first.index,
+          firstBuriedPct: first.percent,
+          descriptionLength: description.length,
+          clauses,
+          count: buriedInfo.buried.length,
+          message: `Verbose description (${description.length} chars) buries ${buriedInfo.buried.length} normative/safety clause(s) (${samples}) past char ${buriedInfo.buryCutoff} (first at char ${first.index}, ${first.percent}%), risking loss under context compression.`,
+          remediation: 'Move normative/safety constraints into the first sentence (<160 chars) or enforce in server-side schema/policy.',
+        });
+      }
+
       if (annotations.readOnlyHint) readOnlyCount += 1;
       else mutatingCount += 1;
       if (annotations.destructiveHint) destructiveCount += 1;
@@ -1244,6 +1340,7 @@ export function convertOpenApiToMcp(specInput, options = {}) {
     zodTs,
     mcpHandlerMjs,
     warnings,
+    advisories,
     stats: {
       totalOperations,
       exportedTools: tools.length,
@@ -1263,6 +1360,7 @@ export function formatToolInventoryMarkdown(result) {
   const stats = result.stats || {};
   const tools = Array.isArray(result.tools) ? result.tools : [];
   const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+  const advisories = Array.isArray(result.advisories) ? result.advisories : [];
 
   const exportedTools = stats.exportedTools ?? tools.length;
   const destructiveCount = stats.destructiveCount ?? 0;
@@ -1317,6 +1415,15 @@ export function formatToolInventoryMarkdown(result) {
     lines.push('', '### Warnings', '');
     for (const warning of warnings) {
       lines.push(`- ${esc(warning)}`);
+    }
+  }
+
+  if (advisories.length > 0) {
+    lines.push('', '### Advisories', '');
+    for (const advisory of advisories) {
+      const label = advisory.id ? `\`${esc(advisory.id)}\`` : 'ADVISORY';
+      const target = advisory.tool ? ` (\`${esc(advisory.tool)}\`)` : '';
+      lines.push(`- ${label}${target}: ${esc(advisory.message || '')}`);
     }
   }
 

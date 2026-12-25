@@ -7,7 +7,7 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that convert
 
 1. **`tools.json`** — MCP `tools/list` definitions with resolved JSON Schemas and inferred safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 2. **`schemas.zod.ts`** — Ready-to-use TypeScript **Zod** schemas, `z.infer` input types, and a typed `mcpToolRegistry`.
-3. **`mcp-handler.mjs`** — Minimal zero-dependency Node 22 **Streamable HTTP (`/mcp`)** handler scaffold with `dry_run` short-circuit previewing, SSRF-safe public `https://` upstream validation, CORS headers, and **RFC 9728** `/.well-known/oauth-protected-resource` + `401 WWW-Authenticate` hooks.
+3. **`mcp-handler.mjs`** — Minimal zero-dependency Node 22 **Streamable HTTP (`/mcp`)** handler scaffold with `dry_run` short-circuit previewing, SSRF-safe public `https://` upstream validation, hardened CORS (`Access-Control-Expose-Headers: Mcp-Session-Id, WWW-Authenticate` + optional `ALLOWED_ORIGINS` allowlist with `Vary: Origin` and HTTP `403` JSON rejection), relative `308 Permanent Redirect` for `/mcp/`, and **RFC 9728** `/.well-known/oauth-protected-resource` + `401 WWW-Authenticate` hooks.
 
 > **Try it live in your browser (zero backend, zero install):**  
 > **[OpenAPI 3.x → MCP & Zod Previewer (EN)](https://yibai2175-ai.github.io/tools/openapi-to-mcp-preview/)** · **[JP](https://yibai2175-ai.github.io/jp/tools/openapi-to-mcp-preview/)** — paste any OpenAPI JSON spec or load the Stripe, Notion, and GitHub presets directly in your browser.
@@ -28,6 +28,8 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that convert
 - **OpenAPI 3.0 / 3.1 JSON + basic YAML** — handles nested mappings, sequences, inline flow objects/arrays, block scalars (`|` / `>`), comments, booleans, numbers, and quotes.
 - **Cycle-safe `$ref` & `allOf` resolver** — dereferences local `#/components/schemas/*` pointers, merges `allOf` properties and `required` lists, and breaks self-referential or mutually recursive cycles without crashing.
 - **MCP safety annotation inference** — automatically infers `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` from HTTP verbs and operation intent (`cancel`, `refund`, `archive`, `delete`, `revoke`, etc.).
+- **Hardened Streamable HTTP scaffold (`mcp-handler.mjs`)** — exposes `Access-Control-Expose-Headers: Mcp-Session-Id, WWW-Authenticate`, enforces optional `ALLOWED_ORIGINS` (comma-separated env var or `options.allowedOrigins`; echoes matched `Origin` + `Vary: Origin`, rejects disallowed `Origin` with HTTP `403` `{"error":"origin_not_allowed"}`, defaults to `*` when unset), and redirects `/mcp/` with a relative `308 Permanent Redirect` (`Location: /mcp?<query>`) preserving `POST`/`GET`/`DELETE` without HTTPS-to-HTTP downgrades (`OPTIONS /mcp/` returns `204`).
+- **Compression-survival advisory (`BURIED_NORMATIVE_CONSTRAINT`)** — `convertOpenApiToMcp()` returns a non-breaking additive `advisories` array (and includes it in `--json` and `--markdown` when non-empty) flagging generated tool descriptions (`length >= 320`) that bury normative safety clauses past `buryCutoff = Math.min(180, Math.max(160, Math.floor(length * 0.4)))`, matching `mcp-schema-diff` (`549a7cb`), `mcp-server-benchmark` (`55dba02`), `mcp-token-budget-guard` (`d0520b5`), and `actionbridge-mcp` `server.js` parity (`mcp-security-audit` `896c38f` additionally matches standalone `must`/`always`/`required`).
 - **Optional `--dry-run-guard`** — injects an optional `dry_run: boolean` (default `true`) parameter onto mutating operations only, leaving read-only `GET`/`HEAD` tools untouched.
 - **GitHub Action ready** — drop [`action.yml`](action.yml) into CI to regenerate schemas on every OpenAPI change and post a summary to `$GITHUB_STEP_SUMMARY`.
 
@@ -155,7 +157,7 @@ Outputs: `tools-count`, `read-only-count`, `mutating-count`, `destructive-count`
 PORT=8787 UPSTREAM_BASE_URL=https://api.stripe.com node mcp-out/mcp-handler.mjs
 ```
 
-Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable strict RFC 9728 `401 WWW-Authenticate: Bearer resource_metadata="..."` enforcement. To wire live upstream calls, pass `executeLive: true` and `upstreamApiToken` into `createMcpHandler()`.
+Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable strict RFC 9728 `401 WWW-Authenticate: Bearer resource_metadata="..."` enforcement. Set `ALLOWED_ORIGINS` (comma-separated origins, e.g. `https://app.example.com,https://admin.example.com`) to restrict browser access with matched `Origin` echoing, `Vary: Origin`, and HTTP `403` `{"error":"origin_not_allowed"}` rejection (unset defaults to `*`). All responses emit `Access-Control-Expose-Headers: Mcp-Session-Id, WWW-Authenticate`, and trailing-slash `/mcp/` redirects with a relative `308 Permanent Redirect` (`Location: /mcp?<query>`). To wire live upstream calls, pass `executeLive: true` and `upstreamApiToken` into `createMcpHandler()`.
 
 ---
 
@@ -168,9 +170,14 @@ Set `REQUIRED_BEARER_TOKEN`, `PUBLIC_ORIGIN`, and `OAUTH_AUTH_SERVER` to enable 
 
 ### Companion MIT Repositories
 
-- [`actionbridge-mcp`](https://github.com/yibai2175-ai/actionbridge-mcp) — Live `22`-tool read-only `/mcp` workbench (`v2.2.0`, `44` presets + 1-click Markdown Audit Report + `?tool=&preset=&autorun=1` deep links, `5,883` tok / `95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT`), RFC 9728 linter, 24-model `/lab v6.5` & [Glama MCP Connector (`TDQS 4.2/5.0`)](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)
-- [`custom-gpt-to-skill-md`](https://github.com/yibai2175-ai/custom-gpt-to-skill-md) — Custom GPT / Gemini Gem → `SKILL.md`, `CLAUDE.md` & Cursor `.mdc` CLI
+- [`actionbridge-mcp`](https://github.com/yibai2175-ai/actionbridge-mcp) — Live `22`-tool read-only `/mcp` workbench (`v2.2.0`, `44` presets + 1-click Markdown Audit Report + `?tool=&preset=&autorun=1` deep links, `5,883` tok / `95/100 PASS` / `0` `buriedClauses`), RFC 9728 linter, 24-model `/lab v6.5` & [Glama MCP Connector (`TDQS 4.2/5.0`)](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)
 - [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) — RFC 9728 & OAuth 2.1 Remote MCP compliance probe CLI & GitHub Action (+ `HTTPS_DOWNGRADE_REDIRECT` & `BROWSER_ORIGIN_BLOCKED` advisories)
+- [`mcp-client-config-doctor`](https://github.com/yibai2175-ai/mcp-client-config-doctor) — 9-check `.mcp.json` validator & `--fix` auto-repair (+ `TRAILING_SLASH_REMOTE_URL` & `NON_LOOPBACK_HTTP_REMOTE_URL` advisories)
+- [`mcp-schema-diff`](https://github.com/yibai2175-ai/mcp-schema-diff) — Zero-dep `tools/list` SemVer & prompt-injection drift guard (+ `NEW_BURIED_NORMATIVE_CONSTRAINT` regression detector)
+- [`mcp-server-benchmark`](https://github.com/yibai2175-ai/mcp-server-benchmark) — Streamable HTTP latency & SLA benchmark CLI (+ `HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED` & `BURIED_NORMATIVE_CONSTRAINT` advisories)
+- [`mcp-security-audit`](https://github.com/yibai2175-ai/mcp-security-audit) — 10-check tool-poisoning, SSRF & secret audit CLI (+ `BURIED_NORMATIVE_CONSTRAINT` advisory)
+- [`mcp-token-budget-guard`](https://github.com/yibai2175-ai/mcp-token-budget-guard) — 8-check schema token-budget CLI (+ `BURIED_NORMATIVE_CONSTRAINT` compression-survival lint)
+- [`custom-gpt-to-skill-md`](https://github.com/yibai2175-ai/custom-gpt-to-skill-md) — Custom GPT / Gemini Gem → `SKILL.md`, `CLAUDE.md` & Cursor `.mdc` CLI
 - [`mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter) — Zero-dependency OAuth 2.1 PKCE `S256` MCP server starter (Node 22 & CF Workers)
 
 ---

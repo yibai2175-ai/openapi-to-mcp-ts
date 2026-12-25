@@ -5,13 +5,16 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   convertOpenApiToMcp,
+  detectBuriedNormativeConstraints,
   formatToolInventoryMarkdown,
+  NORMATIVE_CLAUSE_RE,
   parseSimpleYaml,
   sanitizeToolName,
   runSelfTest,
@@ -384,6 +387,294 @@ await test('15. formatToolInventoryMarkdown handles empty specs with WARN badge 
   assert.ok(md.includes('| *(none)* | - | - | - | - | 0 |'));
   assert.ok(md.includes('### Warnings'));
   assert.ok(md.includes('No paths found in OpenAPI specification.'));
+});
+
+function httpRequest(port, { method = 'GET', reqPath = '/mcp', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== null ? (typeof body === 'string' ? body : JSON.stringify(body)) : null;
+    const reqHeaders = { ...headers };
+    if (payload !== null && !reqHeaders['Content-Type']) {
+      reqHeaders['Content-Type'] = 'application/json';
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers: reqHeaders }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function withGeneratedServer(handlerOptions, fn) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openapi-mcp-http-'));
+  let server;
+  try {
+    const raw = fs.readFileSync(path.join(EXAMPLES, 'stripe-billing.json'), 'utf8');
+    const out = convertOpenApiToMcp(raw, { dryRunGuard: true });
+    const handlerPath = path.join(tmpDir, 'mcp-handler.mjs');
+    fs.writeFileSync(handlerPath, out.mcpHandlerMjs, 'utf8');
+    execFileSync(process.execPath, ['--check', handlerPath], { stdio: 'pipe' });
+
+    const mod = await import(`${pathToFileURL(handlerPath).href}?t=${Date.now()}-${Math.random()}`);
+    server = http.createServer(mod.createMcpHandler(handlerOptions));
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    await fn(port);
+  } finally {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await test('16. Ephemeral HTTP server exposes CORS headers and redirects /mcp/ with relative 308', async () => {
+  await withGeneratedServer(
+    { publicOrigin: 'https://mcp.example.com', requiredBearerToken: 'test-token' },
+    async (port) => {
+      const optRes = await httpRequest(port, {
+        method: 'OPTIONS',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://client.example.org' },
+      });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers['access-control-allow-origin'], '*');
+      const exposeOpt = String(optRes.headers['access-control-expose-headers'] || '');
+      assert.ok(exposeOpt.includes('Mcp-Session-Id'));
+      assert.ok(exposeOpt.includes('WWW-Authenticate'));
+
+      const optSlash = await httpRequest(port, { method: 'OPTIONS', reqPath: '/mcp/' });
+      assert.equal(optSlash.status, 204);
+
+      for (const method of ['POST', 'GET', 'DELETE']) {
+        const redir = await httpRequest(port, {
+          method,
+          reqPath: '/mcp/?session=s1&mode=test',
+          headers: { Origin: 'https://client.example.org' },
+        });
+        assert.equal(redir.status, 308, `${method} /mcp/ must return 308`);
+        assert.equal(redir.headers.location, '/mcp?session=s1&mode=test');
+        assert.ok(!String(redir.headers.location).startsWith('http'), 'Location must be relative');
+        const exposeRedir = String(redir.headers['access-control-expose-headers'] || '');
+        assert.ok(exposeRedir.includes('Mcp-Session-Id'));
+        assert.ok(exposeRedir.includes('WWW-Authenticate'));
+      }
+
+      const unauth = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        body: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      assert.equal(unauth.status, 401);
+      assert.ok(String(unauth.headers['www-authenticate'] || '').includes('resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"'));
+      assert.ok(String(unauth.headers['access-control-expose-headers'] || '').includes('WWW-Authenticate'));
+      assert.ok(String(unauth.headers['access-control-expose-headers'] || '').includes('Mcp-Session-Id'));
+
+      const okRes = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        headers: { Authorization: 'Bearer test-token' },
+        body: { jsonrpc: '2.0', id: 2, method: 'ping' },
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers['access-control-allow-origin'], '*');
+      assert.ok(String(okRes.headers['access-control-expose-headers'] || '').includes('Mcp-Session-Id'));
+      assert.ok(String(okRes.headers['access-control-expose-headers'] || '').includes('WWW-Authenticate'));
+    }
+  );
+});
+
+await test('17. Ephemeral HTTP server enforces ALLOWED_ORIGINS allowlist (echo + Vary) vs 403 block', async () => {
+  await withGeneratedServer(
+    { publicOrigin: 'https://mcp.example.com', allowedOrigins: 'https://app.example.com, https://admin.example.com/' },
+    async (port) => {
+      const allowedPost = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://app.example.com' },
+        body: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      assert.equal(allowedPost.status, 200);
+      assert.equal(allowedPost.headers['access-control-allow-origin'], 'https://app.example.com');
+      assert.equal(allowedPost.headers.vary, 'Origin');
+      assert.ok(String(allowedPost.headers['access-control-expose-headers'] || '').includes('Mcp-Session-Id'));
+      assert.ok(String(allowedPost.headers['access-control-expose-headers'] || '').includes('WWW-Authenticate'));
+
+      const allowedPreflight = await httpRequest(port, {
+        method: 'OPTIONS',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://admin.example.com' },
+      });
+      assert.equal(allowedPreflight.status, 204);
+      assert.equal(allowedPreflight.headers['access-control-allow-origin'], 'https://admin.example.com');
+      assert.equal(allowedPreflight.headers.vary, 'Origin');
+
+      const allowedSlash = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp/?v=1',
+        headers: { Origin: 'https://app.example.com' },
+      });
+      assert.equal(allowedSlash.status, 308);
+      assert.equal(allowedSlash.headers.location, '/mcp?v=1');
+      assert.equal(allowedSlash.headers['access-control-allow-origin'], 'https://app.example.com');
+      assert.equal(allowedSlash.headers.vary, 'Origin');
+
+      const blockedPost = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://evil.example' },
+        body: { jsonrpc: '2.0', id: 2, method: 'ping' },
+      });
+      assert.equal(blockedPost.status, 403);
+      assert.deepEqual(JSON.parse(blockedPost.text), { error: 'origin_not_allowed' });
+      assert.equal(blockedPost.headers['access-control-allow-origin'], undefined);
+      assert.equal(blockedPost.headers.vary, 'Origin');
+
+      const blockedOpt = await httpRequest(port, {
+        method: 'OPTIONS',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://evil.example' },
+      });
+      assert.equal(blockedOpt.status, 403);
+      assert.deepEqual(JSON.parse(blockedOpt.text), { error: 'origin_not_allowed' });
+      assert.equal(blockedOpt.headers['access-control-allow-origin'], undefined);
+
+      const noOrigin = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        body: { jsonrpc: '2.0', id: 3, method: 'ping' },
+      });
+      assert.equal(noOrigin.status, 200);
+      assert.equal(noOrigin.headers['access-control-allow-origin'], undefined);
+      assert.equal(noOrigin.headers.vary, 'Origin');
+    }
+  );
+
+  // Also verify process.env.ALLOWED_ORIGINS fallback when option is omitted
+  const prevEnv = process.env.ALLOWED_ORIGINS;
+  process.env.ALLOWED_ORIGINS = 'https://env-allowed.example';
+  try {
+    await withGeneratedServer({ publicOrigin: 'https://mcp.example.com' }, async (port) => {
+      const ok = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://env-allowed.example' },
+        body: { jsonrpc: '2.0', id: 1, method: 'ping' },
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers['access-control-allow-origin'], 'https://env-allowed.example');
+      assert.equal(ok.headers.vary, 'Origin');
+
+      const deny = await httpRequest(port, {
+        method: 'POST',
+        reqPath: '/mcp',
+        headers: { Origin: 'https://env-denied.example' },
+        body: { jsonrpc: '2.0', id: 2, method: 'ping' },
+      });
+      assert.equal(deny.status, 403);
+      assert.deepEqual(JSON.parse(deny.text), { error: 'origin_not_allowed' });
+    });
+  } finally {
+    if (prevEnv === undefined) delete process.env.ALLOWED_ORIGINS;
+    else process.env.ALLOWED_ORIGINS = prevEnv;
+  }
+});
+
+await test('18. BURIED_NORMATIVE_CONSTRAINT advisory detection matches sibling parity', () => {
+  assert.equal(
+    NORMATIVE_CLAUSE_RE.source,
+    "\\b(?:must not|mustn't|do not|don't|never|only when|requires?\\s+(?:explicit\\s+(?:user\\s+)?|user\\s+)?(?:approval|confirm(?:ation)?|consent|auth(?:orization|entication)?)|rate[- ]limit(?:ed|ing|s)?|destructive|irreversible|read[- ]only|delete[sd]?|overwrite[sd]?|forbidden|prohibited)\\b"
+  );
+
+  // Clean fixtures emit empty additive advisories array
+  for (const file of ['stripe-billing.json', 'notion-docs.json', 'github-ops.json']) {
+    const raw = fs.readFileSync(path.join(EXAMPLES, file), 'utf8');
+    const out = convertOpenApiToMcp(raw, { dryRunGuard: true });
+    assert.deepEqual(out.advisories, []);
+  }
+
+  // Exact buryCutoff boundaries: Math.min(180, Math.max(160, Math.floor(length * 0.4)))
+  const padTo = (prefix, tail, totalLen) => {
+    const filler = 'a '.repeat(Math.ceil(totalLen / 2));
+    return `${prefix}${filler.slice(0, Math.max(0, totalLen - prefix.length - tail.length))}${tail}`;
+  };
+  const d320 = padTo('Synchronizes account billing metadata and fetches historical invoices across workspaces. ', ' never run in parallel.', 320);
+  assert.equal(d320.length, 320);
+  assert.equal(detectBuriedNormativeConstraints(d320).buryCutoff, 160);
+  assert.equal(detectBuriedNormativeConstraints(d320).buried[0].clause, 'never');
+
+  const d425 = padTo('Synchronizes account billing metadata and fetches historical invoices across workspaces. ', ' irreversible action.', 425);
+  assert.equal(d425.length, 425);
+  assert.equal(detectBuriedNormativeConstraints(d425).buryCutoff, 170);
+
+  const d500 = padTo('Synchronizes account billing metadata and fetches historical invoices across workspaces. ', ' requires explicit user confirmation.', 500);
+  assert.equal(d500.length, 500);
+  assert.equal(detectBuriedNormativeConstraints(d500).buryCutoff, 180);
+
+  const shortDesc = 'Deletes items immediately. Never call without backup.';
+  assert.ok(shortDesc.length < 320);
+  assert.equal(detectBuriedNormativeConstraints(shortDesc).buried.length, 0);
+
+  const frontLoaded = `Never run without confirmation. ${'Processes billing records across paginated partitions for reporting exports. '.repeat(6)}`;
+  assert.ok(frontLoaded.length >= 320);
+  assert.equal(detectBuriedNormativeConstraints(frontLoaded).buried.length, 0);
+
+  const buriedSpec = {
+    openapi: '3.1.0',
+    info: { title: 'Buried Test API', version: '1.0.0' },
+    paths: {
+      '/sync': {
+        post: {
+          operationId: 'syncRecords',
+          summary: d500,
+        },
+      },
+      '/status': {
+        get: {
+          operationId: 'getStatus',
+          summary: frontLoaded,
+        },
+      },
+      '/ping': {
+        get: {
+          operationId: 'getPing',
+          summary: shortDesc,
+        },
+      },
+    },
+  };
+  const out = convertOpenApiToMcp(buriedSpec, { dryRunGuard: true });
+  assert.equal(out.advisories.length, 1);
+  assert.equal(out.advisories[0].id, 'BURIED_NORMATIVE_CONSTRAINT');
+  assert.equal(out.advisories[0].severity, 'medium');
+  assert.equal(out.advisories[0].tool, 'sync_records');
+  assert.equal(out.advisories[0].buryCutoff, 180);
+  assert.ok(out.advisories[0].firstBuriedIdx >= 180);
+  assert.ok(out.advisories[0].clauses.includes('requires explicit user confirmation'));
+  assert.equal(out.warnings.length, 0);
+
+  const md = formatToolInventoryMarkdown(out);
+  assert.ok(md.includes('### Advisories'));
+  assert.ok(md.includes('`BURIED_NORMATIVE_CONSTRAINT`'));
+  assert.ok(md.includes('`sync_records`'));
+
+  const cliJson = JSON.parse(
+    execFileSync(process.execPath, [BIN, '-', '--json'], {
+      input: JSON.stringify(buriedSpec),
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(cliJson.advisories.length, 1);
+  assert.equal(cliJson.advisories[0].id, 'BURIED_NORMATIVE_CONSTRAINT');
 });
 
 console.log(`\nTest summary: ${passed} passed, ${failed} failed`);
