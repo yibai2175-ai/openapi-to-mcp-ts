@@ -47,6 +47,266 @@ export function detectBuriedNormativeConstraints(description) {
   return { totalCount: matches.length, buryCutoff, buried };
 }
 
+const CLOUD_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+]);
+
+function parseDottedIpv4(value) {
+  const m = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function parseIpv6Hextets(value) {
+  const noZone = value.split('%')[0];
+  if (!noZone || !noZone.includes(':')) return null;
+
+  const doubleColonParts = noZone.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side, allowIpv4Tail) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes('.')) {
+        if (!allowIpv4Tail || i !== tokens.length - 1) return null;
+        const v4 = parseDottedIpv4(tok);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const left = parseSide(doubleColonParts[0], false);
+    const right = parseSide(doubleColonParts[1], true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+  }
+
+  const all = parseSide(doubleColonParts[0], true);
+  if (!all || all.length !== 8) return null;
+  return all;
+}
+
+function classifyBlockedIpv4Octets(octets, { blockLoopback = false } = {}) {
+  const [a, b] = octets;
+  if (a === 0) return 'unspecified-ipv4';
+  if (blockLoopback && a === 127) return 'loopback-bypass';
+  if (a === 10) return 'rfc1918-private';
+  if (a === 172 && b >= 16 && b <= 31) return 'rfc1918-private';
+  if (a === 192 && b === 168) return 'rfc1918-private';
+  if (a === 169 && b === 254) return 'imds-link-local';
+  if (a === 100 && b >= 64 && b <= 127) return 'cgnat-rfc6598';
+  return null;
+}
+
+function extractRawAuthority(urlStr) {
+  if (typeof urlStr !== 'string') return null;
+  const m = urlStr.trim().match(/^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  const authority = m[2];
+  const hasAt = authority.includes('@');
+  const hostPort = hasAt ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
+  let host;
+  if (hostPort.startsWith('[')) {
+    const endBracket = hostPort.indexOf(']');
+    host = endBracket !== -1 ? hostPort.slice(1, endBracket) : hostPort.slice(1);
+  } else {
+    host = hostPort.replace(/:\d+$/, '');
+  }
+  return { scheme, authority, hasAt, host };
+}
+
+function normalizeSsrfHostInput(hostOrUrl) {
+  if (typeof hostOrUrl !== 'string') return '';
+  let raw = hostOrUrl.trim();
+  if (!raw) return '';
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    try {
+      raw = new URL(raw).hostname;
+    } catch {
+      const auth = extractRawAuthority(raw);
+      raw = auth ? auth.host : '';
+    }
+    if (!raw) return '';
+  } else if (!raw.startsWith('[') && /^[^:]+:\d+$/.test(raw)) {
+    raw = raw.slice(0, raw.lastIndexOf(':'));
+  }
+
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    raw = raw.slice(1, -1);
+  }
+  raw = raw.replace(/\.+$/, '').toLowerCase();
+
+  // Keep IPv6 literals intact (URL() rejects zone IDs like fe80::1%eth0 / %25eth0).
+  if (raw.includes(':')) {
+    return raw;
+  }
+
+  // Normalize non-canonical IPv4 forms (decimal, hex, octal/leading-zero, shorthand like 10.1) via WHATWG URL.
+  const isCanonicalIpv4 = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(raw);
+  if (!isCanonicalIpv4) {
+    try {
+      const normalized = new URL(`http://${raw}/`).hostname.toLowerCase().replace(/\.+$/, '');
+      if (normalized) return normalized;
+    } catch {
+      // Keep raw value for explicit cloud metadata name checks.
+    }
+  }
+
+  return raw;
+}
+
+/**
+ * Classify a hostname or URL as a blocked non-loopback SSRF target.
+ *
+ * Returns a canonical reason string when blocked, or null when allowed.
+ * Explicitly spares dev loopback (localhost, *.localhost, 127.0.0.1, [::1])
+ * and public hosts (e.g. api.stripe.com, 100.63.255.254, [64:ff9b::101:101]).
+ */
+export function classifyBlockedSsrfHost(hostOrUrl) {
+  const host = normalizeSsrfHostInput(hostOrUrl);
+  if (!host) return null;
+
+  // Explicit dev loopback allowlist
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1') {
+    return null;
+  }
+
+  // Cloud metadata hostnames
+  if (
+    CLOUD_METADATA_HOSTS.has(host) ||
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog') ||
+    host.endsWith('.instance-data')
+  ) {
+    return 'cloud-metadata-host';
+  }
+
+  // IPv4 literal checks
+  const v4 = parseDottedIpv4(host);
+  if (v4) {
+    return classifyBlockedIpv4Octets(v4, { blockLoopback: false });
+  }
+
+  // IPv6 literal checks (handles both Node 22 hex and dotted forms, plus zone IDs)
+  const h = parseIpv6Hextets(host);
+  if (h) {
+    const isAllZero = h.every((part) => part === 0);
+    if (isAllZero) return 'unspecified-ipv6';
+
+    const isLoopbackV6 =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
+      h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1;
+    if (isLoopbackV6) return null;
+
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    const isIpv4Mapped =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
+      h[4] === 0 && h[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
+      const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
+      return reason ? `ipv4-mapped-ipv6:${reason}` : null;
+    }
+
+    // RFC 6052 well-known NAT64 prefix 64:ff9b::/96
+    const isNat64 =
+      h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 &&
+      h[3] === 0 && h[4] === 0 && h[5] === 0;
+    if (isNat64) {
+      const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
+      const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
+      return reason ? `nat64-rfc6052:${reason}` : null;
+    }
+
+    // IPv6 Unique Local Address fc00::/7
+    if ((h[0] & 0xfe00) === 0xfc00) return 'ipv6-ula';
+
+    // IPv6 Link-Local fe80::/10
+    if ((h[0] & 0xffc0) === 0xfe80) return 'ipv6-link-local';
+  }
+
+  return null;
+}
+
+function resolveServerTemplateUrl(serverObj) {
+  if (!serverObj || typeof serverObj.url !== 'string') return '';
+  let resolved = serverObj.url.trim();
+  if (serverObj.variables && typeof serverObj.variables === 'object') {
+    resolved = resolved.replace(/\{([^}]+)\}/g, (match, name) => {
+      const def = serverObj.variables[name]?.default;
+      return def !== undefined ? String(def) : match;
+    });
+  }
+  return resolved;
+}
+
+function auditUpstreamBaseUrls(spec, options = {}) {
+  const candidates = [];
+  if (options.baseUrl && typeof options.baseUrl === 'string') {
+    candidates.push({ field: 'options.baseUrl', url: options.baseUrl.trim() });
+  }
+  if (Array.isArray(spec.servers)) {
+    for (let i = 0; i < spec.servers.length; i += 1) {
+      const resolved = resolveServerTemplateUrl(spec.servers[i]);
+      if (resolved) {
+        candidates.push({ field: `servers[${i}].url`, url: resolved });
+      }
+    }
+  }
+
+  const findings = [];
+  for (const { field, url } of candidates) {
+    const auth = extractRawAuthority(url);
+    if (!auth) continue; // Relative server path (e.g. /v1) or non-URL string
+
+    const isHttpScheme = auth.scheme === 'http' || auth.scheme === 'https';
+    let reason = null;
+    if (!isHttpScheme) {
+      reason = `non-http-scheme:${auth.scheme}`;
+    } else {
+      const hostReason = classifyBlockedSsrfHost(auth.host) || classifyBlockedSsrfHost(url);
+      if (hostReason) {
+        reason = hostReason;
+      } else if (auth.hasAt) {
+        reason = 'credentialed-authority';
+      }
+    }
+
+    if (reason) {
+      findings.push({
+        id: 'SSRF_UPSTREAM_BASE_URL',
+        severity: 'high',
+        field,
+        url,
+        hostname: normalizeSsrfHostInput(auth.host || url) || auth.host || url,
+        reason,
+        message: `Upstream base URL in ${field} (${url}) targets blocked SSRF/unsafe destination (${reason}).`,
+        remediation: 'Use a public HTTPS upstream origin. For intentional internal/dev testing in generated mcp-handler.mjs, explicitly opt in with ALLOW_PRIVATE_UPSTREAM=1.',
+      });
+    }
+  }
+  return findings;
+}
+
 /**
  * Strip inline YAML comments outside single/double quotes.
  */
@@ -795,7 +1055,7 @@ function generateMcpHandlerMjs(info, tools) {
  *   - RFC 9728 Protected Resource Metadata (/.well-known/oauth-protected-resource)
  *   - 401 WWW-Authenticate: Bearer resource_metadata=... hook when REQUIRED_BEARER_TOKEN is set
  *   - dry_run safety short-circuit for mutating operations
- *   - SSRF-safe public HTTPS upstream guard
+ *   - SSRF-safe public HTTPS upstream guard (opt-in ALLOW_PRIVATE_UPSTREAM=1 for internal/dev testing)
  *
  * Run standalone:
  *   PORT=8787 UPSTREAM_BASE_URL=${info.baseUrl || 'https://api.example.com'} node mcp-handler.mjs
@@ -808,28 +1068,151 @@ import { pathToFileURL } from 'node:url';
 
 export const SERVER_CONFIG = ${embeddedConfig};
 
-function isPrivateOrLoopbackHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\\[|\\]$/g, '');
-  if (!h || h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (/^127\\./.test(h) || /^10\\./.test(h) || /^0\\./.test(h)) return true;
-  if (/^169\\.254\\./.test(h) || /^192\\.168\\./.test(h)) return true;
-  if (/^172\\.(1[6-9]|2\\d|3[01])\\./.test(h)) return true;
+const CLOUD_METADATA_HOSTS = new Set(${JSON.stringify([...CLOUD_METADATA_HOSTS])});
+
+${parseDottedIpv4.toString()}
+
+${parseIpv6Hextets.toString()}
+
+${classifyBlockedIpv4Octets.toString()}
+
+${extractRawAuthority.toString()}
+
+${normalizeSsrfHostInput.toString()}
+
+export ${classifyBlockedSsrfHost.toString()}
+
+function isLoopbackOrLocalHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\\[|\\]$/g, '').replace(/\\.+$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\\./.test(h) || /^0\\./.test(h)) return true;
   return false;
 }
 
-export function buildUpstreamUrl(baseUrl, pathTemplate, args = {}, pathParamNames = [], queryParamNames = []) {
-  const parsedBase = new URL(baseUrl);
-  if (parsedBase.protocol !== 'https:' || isPrivateOrLoopbackHost(parsedBase.hostname)) {
-    throw new Error(\`Refusing unsafe upstream URL: \${parsedBase.origin}\`);
+function validatePathSegmentValue(label, rawValue) {
+  const str = String(rawValue);
+  if (!str || str.includes('\\\\') || str.includes('\\0')) {
+    throw new Error(\`Refusing unsafe upstream path parameter (\${label}): invalid characters\`);
   }
-  let resolvedPath = pathTemplate;
+  if (/(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)/.test(str) || str === '.' || /^\\/{2,}/.test(str)) {
+    throw new Error(\`Refusing unsafe upstream path parameter (\${label}): traversal or host override\`);
+  }
+  let decoded = str;
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      break;
+    }
+  }
+  if (
+    decoded.includes('\\\\') ||
+    decoded.includes('\\0') ||
+    /(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)/.test(decoded) ||
+    decoded === '.' ||
+    /^\\/{2,}/.test(decoded)
+  ) {
+    throw new Error(\`Refusing unsafe upstream path parameter (\${label}): encoded traversal or host override\`);
+  }
+}
+
+function validatePathTemplate(pathTemplate) {
+  const raw = String(pathTemplate ?? '');
+  if (raw.includes('\\\\') || raw.includes('\\0')) {
+    throw new Error(\`Refusing unsafe upstream path: \${raw}\`);
+  }
+  if (/^\\/{2,}/.test(raw) || /^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+    throw new Error(\`Refusing unsafe upstream host-override path: \${raw}\`);
+  }
+  if (/(?:^|\\/)\\.\\.(?:\\/|$)/.test(raw)) {
+    throw new Error(\`Refusing unsafe upstream path traversal: \${raw}\`);
+  }
+  let decoded = raw;
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      break;
+    }
+  }
+  if (
+    decoded.includes('\\\\') ||
+    decoded.includes('\\0') ||
+    /^\\/{2,}/.test(decoded) ||
+    /(?:^|\\/)\\.\\.(?:\\/|$)/.test(decoded)
+  ) {
+    throw new Error(\`Refusing unsafe upstream encoded path traversal: \${raw}\`);
+  }
+}
+
+export function buildUpstreamUrl(baseUrl, pathTemplate, args = {}, pathParamNames = [], queryParamNames = [], opts = {}) {
+  const rawBase = String(baseUrl || '').trim();
+  const allowPrivate = Boolean(
+    opts && opts.allowPrivateUpstream !== undefined
+      ? opts.allowPrivateUpstream
+      : process.env.ALLOW_PRIVATE_UPSTREAM === '1'
+  );
+  const authorityInfo = extractRawAuthority(rawBase);
+  if (!authorityInfo || (authorityInfo.scheme !== 'https' && authorityInfo.scheme !== 'http')) {
+    throw new Error(\`Refusing unsafe upstream URL scheme: \${rawBase}\`);
+  }
+  if (authorityInfo.hasAt) {
+    throw new Error(\`Refusing unsafe credentialed upstream URL authority: \${rawBase}\`);
+  }
+  if (!allowPrivate) {
+    const ssrfReason = classifyBlockedSsrfHost(authorityInfo.host) || classifyBlockedSsrfHost(rawBase);
+    if (ssrfReason) {
+      throw new Error(\`Refusing unsafe upstream SSRF host (\${ssrfReason}): \${rawBase}\`);
+    }
+  }
+  let parsedBase;
+  try {
+    parsedBase = new URL(rawBase);
+  } catch {
+    throw new Error(\`Refusing unsafe upstream URL: \${rawBase}\`);
+  }
+  if (parsedBase.protocol !== 'https:' && parsedBase.protocol !== 'http:') {
+    throw new Error(\`Refusing unsafe upstream URL scheme: \${parsedBase.protocol}\`);
+  }
+  if (parsedBase.username || parsedBase.password) {
+    throw new Error(\`Refusing unsafe credentialed upstream URL: \${parsedBase.origin}\`);
+  }
+  if (!allowPrivate) {
+    if (parsedBase.protocol !== 'https:' || isLoopbackOrLocalHost(parsedBase.hostname)) {
+      throw new Error(\`Refusing unsafe upstream URL: \${parsedBase.origin}\`);
+    }
+    const postParseReason = classifyBlockedSsrfHost(parsedBase.hostname);
+    if (postParseReason) {
+      throw new Error(\`Refusing unsafe upstream SSRF host (\${postParseReason}): \${parsedBase.origin}\`);
+    }
+  }
+
+  validatePathTemplate(pathTemplate);
+  let resolvedPath = String(pathTemplate);
   for (const name of pathParamNames) {
     if (args[name] === undefined || args[name] === null) {
       throw new Error(\`Missing required path parameter: \${name}\`);
     }
+    validatePathSegmentValue(name, args[name]);
     resolvedPath = resolvedPath.replace(\`{\${name}}\`, encodeURIComponent(String(args[name])));
   }
-  const url = new URL(resolvedPath.replace(/^\\/+/, ''), parsedBase.href.replace(/\\/?$/, '/'));
+  const relativePath = resolvedPath.replace(/^\\//, '');
+  if (relativePath.startsWith('/')) {
+    throw new Error(\`Refusing unsafe upstream host-override path: \${pathTemplate}\`);
+  }
+  const baseForResolve = \`\${parsedBase.origin}\${parsedBase.pathname.replace(/\\/?$/, '/')}\`;
+  const url = new URL(relativePath, baseForResolve);
+  if (url.origin !== parsedBase.origin || url.username || url.password) {
+    throw new Error(\`Refusing unsafe upstream origin override: \${url.origin}\`);
+  }
+  const basePathNormalized = parsedBase.pathname.replace(/\\/+$/, '');
+  if (basePathNormalized && url.pathname !== basePathNormalized && !url.pathname.startsWith(\`\${basePathNormalized}/\`)) {
+    throw new Error(\`Refusing unsafe upstream path escape: \${url.pathname}\`);
+  }
   for (const name of queryParamNames) {
     if (args[name] !== undefined && args[name] !== null) {
       url.searchParams.set(name, String(args[name]));
@@ -986,7 +1369,9 @@ export async function dispatchJsonRpc(msg, options = {}) {
     }
 
     try {
-      const targetUrl = buildUpstreamUrl(baseUrl, meta.path, args, meta.pathParams || [], meta.queryParams || []);
+      const targetUrl = buildUpstreamUrl(baseUrl, meta.path, args, meta.pathParams || [], meta.queryParams || [], {
+        allowPrivateUpstream: options.allowPrivateUpstream,
+      });
       const headers = { Accept: 'application/json' };
       const apiToken = options.upstreamApiToken || process.env.UPSTREAM_API_TOKEN;
       if (apiToken) headers.Authorization = \`Bearer \${apiToken}\`;
@@ -1168,6 +1553,10 @@ export function convertOpenApiToMcp(specInput, options = {}) {
     openapiVersion,
     sourceFormat,
   };
+
+  for (const finding of auditUpstreamBaseUrls(spec, options)) {
+    advisories.push(finding);
+  }
 
   const paths = spec.paths && typeof spec.paths === 'object' ? spec.paths : {};
   if (Object.keys(paths).length === 0) {
@@ -1422,7 +1811,7 @@ export function formatToolInventoryMarkdown(result) {
     lines.push('', '### Advisories', '');
     for (const advisory of advisories) {
       const label = advisory.id ? `\`${esc(advisory.id)}\`` : 'ADVISORY';
-      const target = advisory.tool ? ` (\`${esc(advisory.tool)}\`)` : '';
+      const target = advisory.tool ? ` (\`${esc(advisory.tool)}\`)` : advisory.field ? ` (\`${esc(advisory.field)}\`)` : '';
       lines.push(`- ${label}${target}: ${esc(advisory.message || '')}`);
     }
   }

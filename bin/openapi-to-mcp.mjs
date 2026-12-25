@@ -173,11 +173,18 @@ function main() {
     process.stdout.write(`Tools:    ${s.exportedTools} exported (${s.readOnlyCount} read-only, ${s.mutatingCount} mutating, ${s.destructiveCount} destructive)\n`);
     process.stdout.write(`Dry-run:  ${s.dryRunGuardedCount} tool(s) guarded\n`);
     process.stdout.write(`Warnings: ${result.warnings.length}\n`);
+    if (result.advisories.length > 0) {
+      process.stdout.write(`Advisories: ${result.advisories.length}\n`);
+    }
     if (opts.outDir) {
       process.stdout.write(`Written:  ${path.resolve(opts.outDir)}/{tools.json,schemas.zod.ts,mcp-handler.mjs}\n`);
     }
     for (const w of result.warnings) {
       process.stdout.write(`  ! ${w}\n`);
+    }
+    for (const a of result.advisories) {
+      const target = a.tool || a.field || '';
+      process.stdout.write(`  * [${a.id}]${target ? ` (${target})` : ''} ${a.message}\n`);
     }
   } else {
     process.stdout.write(result.toolsJson + '\n');

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  classifyBlockedSsrfHost,
   convertOpenApiToMcp,
   detectBuriedNormativeConstraints,
   formatToolInventoryMarkdown,
@@ -675,6 +676,344 @@ await test('18. BURIED_NORMATIVE_CONSTRAINT advisory detection matches sibling p
   );
   assert.equal(cliJson.advisories.length, 1);
   assert.equal(cliJson.advisories[0].id, 'BURIED_NORMATIVE_CONSTRAINT');
+});
+
+await test('19. classifyBlockedSsrfHost blocks IMDS 169.254/16 incl. non-canonical IPv4 forms', () => {
+  for (const target of [
+    '169.254.169.254',
+    '169.254.169.254.',
+    '169.254.169.254:80',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://169.254.0.1/api',
+    '169.254.255.254',
+    '0xa9fea9fe',
+    '2852039166',
+  ]) {
+    assert.equal(classifyBlockedSsrfHost(target), 'imds-link-local', `expected imds-link-local for ${target}`);
+  }
+});
+
+await test('20. classifyBlockedSsrfHost blocks cloud metadata hostnames and subdomains', () => {
+  for (const target of [
+    'metadata.google.internal',
+    'METADATA.GOOGLE.INTERNAL.',
+    'foo.metadata.google.internal',
+    'metadata.goog',
+    'sub.metadata.goog',
+    'instance-data',
+    'instance-data.ec2.internal',
+    'http://metadata.google.internal/computeMetadata/v1/',
+  ]) {
+    assert.equal(classifyBlockedSsrfHost(target), 'cloud-metadata-host', `expected cloud-metadata-host for ${target}`);
+  }
+});
+
+await test('21. classifyBlockedSsrfHost blocks RFC 1918 private ranges and spares adjacent public IPs', () => {
+  for (const target of [
+    '10.0.0.1',
+    '10.255.255.255',
+    '012.0.0.1',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.168.0.1',
+    '192.168.255.254',
+    'http://10.1/internal',
+  ]) {
+    assert.equal(classifyBlockedSsrfHost(target), 'rfc1918-private', `expected rfc1918-private for ${target}`);
+  }
+  assert.equal(classifyBlockedSsrfHost('172.15.255.255'), null);
+  assert.equal(classifyBlockedSsrfHost('172.32.0.0'), null);
+});
+
+await test('22. classifyBlockedSsrfHost blocks RFC 6598 CGNAT 100.64/10 and spares boundary public IPs', () => {
+  assert.equal(classifyBlockedSsrfHost('100.64.0.0'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.64.0.1'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.100.100.200'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.127.255.254'), 'cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('100.63.255.254'), null);
+  assert.equal(classifyBlockedSsrfHost('100.128.0.1'), null);
+});
+
+await test('23. classifyBlockedSsrfHost blocks dotted and Node 22 hex IPv4-mapped IPv6 incl. loopback bypass', () => {
+  assert.equal(classifyBlockedSsrfHost('::ffff:169.254.169.254'), 'ipv4-mapped-ipv6:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:a9fe:a9fe]'), 'ipv4-mapped-ipv6:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[::ffff:169.254.169.254]/'), 'ipv4-mapped-ipv6:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('::ffff:127.0.0.1'), 'ipv4-mapped-ipv6:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:7f00:1]'), 'ipv4-mapped-ipv6:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('::ffff:10.0.0.1'), 'ipv4-mapped-ipv6:rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('::ffff:100.64.0.1'), 'ipv4-mapped-ipv6:cgnat-rfc6598');
+  assert.equal(classifyBlockedSsrfHost('::ffff:1.1.1.1'), null);
+  assert.equal(classifyBlockedSsrfHost('[::ffff:101:101]'), null);
+});
+
+await test('24. classifyBlockedSsrfHost blocks RFC 6052 NAT64 64:ff9b::/96 private targets and spares public NAT64', () => {
+  assert.equal(classifyBlockedSsrfHost('64:ff9b::169.254.169.254'), 'nat64-rfc6052:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::a9fe:a9fe]'), 'nat64-rfc6052:imds-link-local');
+  assert.equal(classifyBlockedSsrfHost('64:ff9b::127.0.0.1'), 'nat64-rfc6052:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::7f00:1]'), 'nat64-rfc6052:loopback-bypass');
+  assert.equal(classifyBlockedSsrfHost('64:ff9b::10.0.0.1'), 'nat64-rfc6052:rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('64:ff9b::192.168.1.1'), 'nat64-rfc6052:rfc1918-private');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101]'), null);
+});
+
+await test('25. classifyBlockedSsrfHost blocks IPv6 ULA, link-local (+ zone IDs), and unspecified addresses', () => {
+  assert.equal(classifyBlockedSsrfHost('fc00::1'), 'ipv6-ula');
+  assert.equal(classifyBlockedSsrfHost('fd00:ec2::254'), 'ipv6-ula');
+  assert.equal(classifyBlockedSsrfHost('fe80::1'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('febf::1'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('fe80::1%eth0'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[fe80::1%eth0]:8080/api'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('http://[fe80::1%25eth0]/api'), 'ipv6-link-local');
+  assert.equal(classifyBlockedSsrfHost('fec0::1'), null);
+  assert.equal(classifyBlockedSsrfHost('0.0.0.0'), 'unspecified-ipv4');
+  assert.equal(classifyBlockedSsrfHost('0.1.2.3'), 'unspecified-ipv4');
+  assert.equal(classifyBlockedSsrfHost('0'), 'unspecified-ipv4');
+  assert.equal(classifyBlockedSsrfHost('[::]'), 'unspecified-ipv6');
+  assert.equal(classifyBlockedSsrfHost('[0:0:0:0:0:0:0:0]'), 'unspecified-ipv6');
+});
+
+await test('26. classifyBlockedSsrfHost spares dev loopback and public HTTPS hosts', () => {
+  for (const allowed of [
+    'localhost',
+    'LOCALHOST.',
+    'dev.localhost',
+    '127.0.0.1',
+    'http://127.0.0.1:8787/mcp',
+    '[::1]',
+    '[0:0:0:0:0:0:0:1]',
+    'https://api.stripe.com',
+    'api.github.com',
+    '93.184.216.34',
+    '[2606:2800:220:1:248:1893:25c8:1946]',
+    '',
+  ]) {
+    assert.equal(classifyBlockedSsrfHost(allowed), null, `expected allowed for ${allowed}`);
+  }
+});
+
+await test('27. Conversion-time audit emits SSRF_UPSTREAM_BASE_URL without breaking public or localhost specs', () => {
+  // Public & dev loopback specs emit zero SSRF advisories
+  const cleanSpec = {
+    openapi: '3.1.0',
+    info: { title: 'Clean API', version: '1.0.0' },
+    servers: [
+      { url: 'https://api.example.com/v1' },
+      { url: 'http://localhost:3000/v1' },
+      { url: 'http://127.0.0.1:8787/v1' },
+      { url: 'http://[::1]:8080/v1' },
+      { url: '/relative/v1' },
+    ],
+    paths: { '/ping': { get: { operationId: 'ping' } } },
+  };
+  const cleanOut = convertOpenApiToMcp(cleanSpec);
+  assert.deepEqual(cleanOut.advisories, []);
+
+  // Blocked servers[].url (incl. template default), options.baseUrl, non-http scheme, and creds emit advisories
+  const riskySpec = {
+    openapi: '3.1.0',
+    info: { title: 'Risky API', version: '1.0.0' },
+    servers: [
+      { url: 'http://169.254.169.254/latest' },
+      { url: 'https://{host}/api', variables: { host: { default: 'metadata.google.internal' } } },
+      { url: 'https://100.64.0.10/v1' },
+      { url: 'https://[64:ff9b::10.0.0.1]/v1' },
+      { url: 'https://[fd00:ec2::254]/v1' },
+      { url: 'http://[fe80::1%eth0]:8080/v1' },
+      { url: 'file:///etc/passwd' },
+      { url: 'https://user:pass@api.example.com/v1' },
+    ],
+    paths: { '/ping': { get: { operationId: 'ping' } } },
+  };
+  const riskyOut = convertOpenApiToMcp(riskySpec, { baseUrl: 'https://192.168.1.50/internal' });
+  assert.equal(riskyOut.stats.exportedTools, 1);
+  assert.equal(riskyOut.advisories.length, 9);
+  for (const adv of riskyOut.advisories) {
+    assert.equal(adv.id, 'SSRF_UPSTREAM_BASE_URL');
+    assert.equal(adv.severity, 'high');
+    assert.ok(adv.field && adv.reason && adv.message && adv.remediation);
+  }
+  const byField = new Map(riskyOut.advisories.map((a) => [a.field, a.reason]));
+  assert.equal(byField.get('options.baseUrl'), 'rfc1918-private');
+  assert.equal(byField.get('servers[0].url'), 'imds-link-local');
+  assert.equal(byField.get('servers[1].url'), 'cloud-metadata-host');
+  assert.equal(byField.get('servers[2].url'), 'cgnat-rfc6598');
+  assert.equal(byField.get('servers[3].url'), 'nat64-rfc6052:rfc1918-private');
+  assert.equal(byField.get('servers[4].url'), 'ipv6-ula');
+  assert.equal(byField.get('servers[5].url'), 'ipv6-link-local');
+  assert.equal(byField.get('servers[6].url'), 'non-http-scheme:file');
+  assert.equal(byField.get('servers[7].url'), 'credentialed-authority');
+});
+
+await test('28. SSRF_UPSTREAM_BASE_URL surfaces in Markdown, CLI --json, and CLI --format summary', () => {
+  const spec = {
+    openapi: '3.1.0',
+    info: { title: 'IMDS Spec', version: '1.0.0' },
+    servers: [{ url: 'http://169.254.169.254/latest' }],
+    paths: { '/meta': { get: { operationId: 'getMeta' } } },
+  };
+  const out = convertOpenApiToMcp(spec);
+  const md = formatToolInventoryMarkdown(out);
+  assert.ok(md.includes('### Advisories'));
+  assert.ok(md.includes('`SSRF_UPSTREAM_BASE_URL` (`servers[0].url`)'));
+
+  const cliJson = JSON.parse(
+    execFileSync(process.execPath, [BIN, '-', '--json'], {
+      input: JSON.stringify(spec),
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(cliJson.advisories.length, 1);
+  assert.equal(cliJson.advisories[0].id, 'SSRF_UPSTREAM_BASE_URL');
+
+  const cliSummary = execFileSync(process.execPath, [BIN, '-', '--format', 'summary'], {
+    input: JSON.stringify(spec),
+    encoding: 'utf8',
+  });
+  assert.ok(cliSummary.includes('Advisories: 1'));
+  assert.ok(cliSummary.includes('[SSRF_UPSTREAM_BASE_URL] (servers[0].url)'));
+});
+
+async function loadGeneratedHandlerModule() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openapi-mcp-ssrf-'));
+  const raw = fs.readFileSync(path.join(EXAMPLES, 'stripe-billing.json'), 'utf8');
+  const out = convertOpenApiToMcp(raw, { dryRunGuard: true });
+  const handlerPath = path.join(tmpDir, 'mcp-handler.mjs');
+  fs.writeFileSync(handlerPath, out.mcpHandlerMjs, 'utf8');
+  execFileSync(process.execPath, ['--check', handlerPath], { stdio: 'pipe' });
+  const mod = await import(`${pathToFileURL(handlerPath).href}?t=${Date.now()}-${Math.random()}`);
+  return { mod, cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }) };
+}
+
+await test('29. Generated buildUpstreamUrl rejects non-http(s) schemes and plain http by default', async () => {
+  const { mod, cleanup } = await loadGeneratedHandlerModule();
+  try {
+    for (const badBase of [
+      'file:///etc/passwd',
+      'ftp://api.example.com/v1',
+      'gopher://api.example.com:6379/1',
+      'javascript:alert(1)',
+      'data:text/plain;base64,SGVsbG8=',
+      'http://api.example.com/v1',
+      'http://127.0.0.1:9999',
+    ]) {
+      assert.throws(() => mod.buildUpstreamUrl(badBase, '/v1/items'), /Refusing unsafe upstream/, `should reject ${badBase}`);
+    }
+    assert.equal(
+      mod.buildUpstreamUrl('https://api.example.com/v1', '/customers/{id}', { id: 'cus_123', limit: 10 }, ['id'], ['limit']),
+      'https://api.example.com/v1/customers/cus_123?limit=10'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+await test('30. Generated buildUpstreamUrl rejects credentialed authority (@) tricks even with ALLOW_PRIVATE_UPSTREAM=1', async () => {
+  const { mod, cleanup } = await loadGeneratedHandlerModule();
+  try {
+    for (const credUrl of [
+      'https://user:pass@api.example.com/v1',
+      'https://@api.example.com/v1',
+      'https://api.example.com@169.254.169.254/latest',
+      'http://user:pass@10.0.0.5/api',
+    ]) {
+      assert.throws(
+        () => mod.buildUpstreamUrl(credUrl, '/v1/items'),
+        /Refusing unsafe credentialed upstream/,
+        `default should reject ${credUrl}`
+      );
+      assert.throws(
+        () => mod.buildUpstreamUrl(credUrl, '/v1/items', {}, [], [], { allowPrivateUpstream: true }),
+        /Refusing unsafe credentialed upstream/,
+        `opt-in should still reject ${credUrl}`
+      );
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+await test('31. Generated buildUpstreamUrl rejects path-traversal and host-override attempts', async () => {
+  const { mod, cleanup } = await loadGeneratedHandlerModule();
+  try {
+    for (const badPath of [
+      '//evil.com/steal',
+      'https://evil.com/steal',
+      '/v1/../secret',
+      '/v1/%2e%2e/secret',
+      '/v1/%252e%252e/secret',
+      '/v1\\..\\secret',
+      '/v1/items\0/x',
+    ]) {
+      assert.throws(
+        () => mod.buildUpstreamUrl('https://api.example.com/api', badPath),
+        /Refusing unsafe upstream/,
+        `should reject bad pathTemplate ${badPath}`
+      );
+    }
+    for (const badParam of ['..', '.', '../admin', 'foo/../bar', '%2e%2e', '%2e%2e%2fadmin', 'a\\b', '//evil.com']) {
+      assert.throws(
+        () => mod.buildUpstreamUrl('https://api.example.com/v1', '/items/{id}', { id: badParam }, ['id']),
+        /Refusing unsafe upstream path parameter/,
+        `should reject bad path param ${badParam}`
+      );
+    }
+    // Legitimate IDs containing single or double dots inline still work
+    assert.equal(
+      mod.buildUpstreamUrl('https://api.example.com/v1', '/items/{id}', { id: 'v1.2.3' }, ['id']),
+      'https://api.example.com/v1/items/v1.2.3'
+    );
+    assert.equal(
+      mod.buildUpstreamUrl('https://api.example.com/v1', '/items/{id}', { id: 'range..end' }, ['id']),
+      'https://api.example.com/v1/items/range..end'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+await test('32. Generated buildUpstreamUrl blocks SSRF hosts by default and honors ALLOW_PRIVATE_UPSTREAM=1 opt-in', async () => {
+  const { mod, cleanup } = await loadGeneratedHandlerModule();
+  const prev = process.env.ALLOW_PRIVATE_UPSTREAM;
+  try {
+    delete process.env.ALLOW_PRIVATE_UPSTREAM;
+    assert.equal(mod.classifyBlockedSsrfHost('169.254.169.254'), 'imds-link-local');
+    assert.equal(mod.classifyBlockedSsrfHost('64:ff9b::127.0.0.1'), 'nat64-rfc6052:loopback-bypass');
+    assert.equal(mod.classifyBlockedSsrfHost('[::ffff:a9fe:a9fe]'), 'ipv4-mapped-ipv6:imds-link-local');
+
+    for (const blocked of [
+      'https://169.254.169.254/latest',
+      'https://metadata.google.internal/computeMetadata/v1',
+      'https://10.0.0.5/api',
+      'https://172.16.0.10/api',
+      'https://192.168.1.20/api',
+      'https://100.64.0.1/api',
+      'https://[::ffff:169.254.169.254]/latest',
+      'https://[::ffff:7f00:1]/api',
+      'https://[64:ff9b::10.0.0.1]/api',
+      'https://[fd00:ec2::254]/latest',
+      'https://[fe80::1%eth0]/api',
+      'https://0.0.0.0/api',
+      'https://[::]/api',
+      'https://localhost:8443/api',
+      'https://127.0.0.1:8443/api',
+      'https://[::1]:8443/api',
+    ]) {
+      assert.throws(() => mod.buildUpstreamUrl(blocked, '/v1/ping'), /Refusing unsafe upstream/, `should block ${blocked}`);
+    }
+
+    // Opt-in via env ALLOW_PRIVATE_UPSTREAM=1 permits private/http dev testing
+    process.env.ALLOW_PRIVATE_UPSTREAM = '1';
+    assert.equal(mod.buildUpstreamUrl('http://127.0.0.1:9999', '/v1/ping'), 'http://127.0.0.1:9999/v1/ping');
+    assert.equal(mod.buildUpstreamUrl('http://10.0.0.5:8080/api', '/v1/ping'), 'http://10.0.0.5:8080/api/v1/ping');
+    // Still rejects non-http(s) schemes and traversal even with ALLOW_PRIVATE_UPSTREAM=1
+    assert.throws(() => mod.buildUpstreamUrl('file:///etc/passwd', '/x'), /Refusing unsafe upstream URL scheme/);
+    assert.throws(() => mod.buildUpstreamUrl('http://10.0.0.5:8080', '//evil.com/x'), /Refusing unsafe upstream/);
+    assert.throws(() => mod.buildUpstreamUrl('http://10.0.0.5:8080', '/v1/../etc/passwd'), /Refusing unsafe upstream/);
+  } finally {
+    if (prev === undefined) delete process.env.ALLOW_PRIVATE_UPSTREAM;
+    else process.env.ALLOW_PRIVATE_UPSTREAM = prev;
+    cleanup();
+  }
 });
 
 console.log(`\nTest summary: ${passed} passed, ${failed} failed`);
