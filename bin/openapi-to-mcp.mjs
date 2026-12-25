@@ -149,6 +149,7 @@ function main() {
       stats: result.stats,
       warnings: result.warnings,
       advisories: result.advisories,
+      tokenBudget: result.tokenBudget,
       writtenTo: opts.outDir ? path.resolve(opts.outDir) : null,
       files: opts.outDir ? ['tools.json', 'schemas.zod.ts', 'mcp-handler.mjs'] : [],
     }, null, 2) + '\n');

@@ -12,6 +12,19 @@
 const HTTP_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head'];
 const MAX_REF_DEPTH = 32;
 
+export const DEFAULT_PROTOCOL_VERSION = '2026-06-18';
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
+  '2026-06-18',
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+]);
+export const DEFAULT_TOKEN_BUDGET_THRESHOLDS = Object.freeze({
+  perToolWarnTokens: 500,
+  totalWarnTokens: 4000,
+});
+
 const DESTRUCTIVE_VERBS = /\b(delete|remove|destroy|purge|drop|revoke|cancel|void|refund|archive|close|terminate|wipe|erase|reset|disable|suspend|ban|uninstall|unbind|unlink)\b/i;
 const IDEMPOTENT_VERBS = /\b(get|list|fetch|read|search|find|lookup|check|verify|validate|inspect|audit|set|replace|put|upsert)\b/i;
 
@@ -209,13 +222,14 @@ export function classifyBlockedSsrfHost(hostOrUrl) {
   // IPv6 literal checks (handles both Node 22 hex and dotted forms, plus zone IDs)
   const h = parseIpv6Hextets(host);
   if (h) {
+    const hasZoneId = host.includes('%');
     const isAllZero = h.every((part) => part === 0);
     if (isAllZero) return 'unspecified-ipv6';
 
     const isLoopbackV6 =
       h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
       h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1;
-    if (isLoopbackV6) return null;
+    if (isLoopbackV6) return hasZoneId ? 'ipv6-zone-id' : null;
 
     // IPv4-mapped IPv6 ::ffff:0:0/96
     const isIpv4Mapped =
@@ -224,7 +238,8 @@ export function classifyBlockedSsrfHost(hostOrUrl) {
     if (isIpv4Mapped) {
       const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
       const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
-      return reason ? `ipv4-mapped-ipv6:${reason}` : null;
+      if (reason) return `ipv4-mapped-ipv6:${reason}`;
+      return hasZoneId ? 'ipv6-zone-id' : null;
     }
 
     // RFC 6052 well-known NAT64 prefix 64:ff9b::/96
@@ -234,7 +249,13 @@ export function classifyBlockedSsrfHost(hostOrUrl) {
     if (isNat64) {
       const embedded = [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
       const reason = classifyBlockedIpv4Octets(embedded, { blockLoopback: true });
-      return reason ? `nat64-rfc6052:${reason}` : null;
+      if (reason) return `nat64-rfc6052:${reason}`;
+      return hasZoneId ? 'ipv6-zone-id' : null;
+    }
+
+    // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) {
+      return 'nat64-local-rfc8215';
     }
 
     // IPv6 Unique Local Address fc00::/7
@@ -242,16 +263,22 @@ export function classifyBlockedSsrfHost(hostOrUrl) {
 
     // IPv6 Link-Local fe80::/10
     if ((h[0] & 0xffc0) === 0xfe80) return 'ipv6-link-local';
+
+    // Any remaining IPv6 literal with an interface zone ID (%eth0 / %25eth0)
+    if (hasZoneId) return 'ipv6-zone-id';
   }
 
   return null;
 }
 
-function resolveServerTemplateUrl(serverObj) {
+function resolveServerTemplateUrl(serverObj, overrides = null) {
   if (!serverObj || typeof serverObj.url !== 'string') return '';
   let resolved = serverObj.url.trim();
   if (serverObj.variables && typeof serverObj.variables === 'object') {
     resolved = resolved.replace(/\{([^}]+)\}/g, (match, name) => {
+      if (overrides && Object.prototype.hasOwnProperty.call(overrides, name)) {
+        return String(overrides[name]);
+      }
       const def = serverObj.variables[name]?.default;
       return def !== undefined ? String(def) : match;
     });
@@ -259,51 +286,168 @@ function resolveServerTemplateUrl(serverObj) {
   return resolved;
 }
 
-function auditUpstreamBaseUrls(spec, options = {}) {
-  const candidates = [];
-  if (options.baseUrl && typeof options.baseUrl === 'string') {
-    candidates.push({ field: 'options.baseUrl', url: options.baseUrl.trim() });
-  }
-  if (Array.isArray(spec.servers)) {
-    for (let i = 0; i < spec.servers.length; i += 1) {
-      const resolved = resolveServerTemplateUrl(spec.servers[i]);
-      if (resolved) {
-        candidates.push({ field: `servers[${i}].url`, url: resolved });
-      }
+const NON_HTTP_SCHEME_NO_SLASH_RE = /^(file|ftp|gopher|javascript|data|dict|ldap|ldaps|ws|wss):/i;
+
+function evaluateUpstreamUrlReason(url) {
+  const auth = extractRawAuthority(url);
+  if (!auth) {
+    const bareScheme = url.match(NON_HTTP_SCHEME_NO_SLASH_RE);
+    if (bareScheme) {
+      return { reason: `non-http-scheme:${bareScheme[1].toLowerCase()}`, hostname: url };
     }
+    return null;
   }
 
+  const isHttpScheme = auth.scheme === 'http' || auth.scheme === 'https';
+  let reason = null;
+  if (!isHttpScheme) {
+    reason = `non-http-scheme:${auth.scheme}`;
+  } else {
+    const hostReason = classifyBlockedSsrfHost(auth.host) || classifyBlockedSsrfHost(url);
+    if (hostReason) {
+      reason = hostReason;
+    } else if (auth.hasAt) {
+      reason = 'credentialed-authority';
+    }
+  }
+  if (!reason) return null;
+  return {
+    reason,
+    hostname: normalizeSsrfHostInput(auth.host || url) || auth.host || url,
+  };
+}
+
+function evaluateServerVariableValueReason(rawVal) {
+  if (rawVal === null || rawVal === undefined) return null;
+  const val = String(rawVal).trim();
+  if (!val) return null;
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(val)) {
+    return evaluateUpstreamUrlReason(val);
+  }
+  const bareScheme = val.match(NON_HTTP_SCHEME_NO_SLASH_RE);
+  if (bareScheme) {
+    return { reason: `non-http-scheme:${bareScheme[1].toLowerCase()}`, hostname: val };
+  }
+  if (val.includes('@')) {
+    const afterAt = val.slice(val.lastIndexOf('@') + 1).replace(/[/?#].*$/, '');
+    const afterAtHost = afterAt.startsWith('[')
+      ? afterAt.slice(1, afterAt.indexOf(']') === -1 ? afterAt.length : afterAt.indexOf(']'))
+      : afterAt.replace(/:\d+$/, '');
+    const hostReason = classifyBlockedSsrfHost(afterAtHost);
+    return {
+      reason: hostReason || 'credentialed-authority',
+      hostname: normalizeSsrfHostInput(afterAtHost || val) || afterAtHost || val,
+    };
+  }
+  // Avoid false positives on harmless single-label path/port tokens (e.g. "0", "8080", "v1", "prod")
+  const looksLikeHostOrIp =
+    val.includes('.') ||
+    val.includes(':') ||
+    val.includes('%') ||
+    /^0x[0-9a-f]+$/i.test(val) ||
+    CLOUD_METADATA_HOSTS.has(val.toLowerCase());
+  if (looksLikeHostOrIp) {
+    const hostReason = classifyBlockedSsrfHost(val);
+    if (hostReason) {
+      return {
+        reason: hostReason,
+        hostname: normalizeSsrfHostInput(val) || val,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Audit OpenAPI `servers[].url`, `servers[].variables.*.default` / `enum`, and
+ * `options.baseUrl` for unsafe SSRF, IMDS, private, NAT64, IPv6 zone ID, `@` userinfo,
+ * and non-http(s) scheme targets.
+ */
+export function auditUpstreamBaseUrls(spec, options = {}) {
+  const safeSpec = spec && typeof spec === 'object' ? spec : {};
   const findings = [];
-  for (const { field, url } of candidates) {
-    const auth = extractRawAuthority(url);
-    if (!auth) continue; // Relative server path (e.g. /v1) or non-URL string
+  const seen = new Set();
 
-    const isHttpScheme = auth.scheme === 'http' || auth.scheme === 'https';
-    let reason = null;
-    if (!isHttpScheme) {
-      reason = `non-http-scheme:${auth.scheme}`;
-    } else {
-      const hostReason = classifyBlockedSsrfHost(auth.host) || classifyBlockedSsrfHost(url);
-      if (hostReason) {
-        reason = hostReason;
-      } else if (auth.hasAt) {
-        reason = 'credentialed-authority';
+  const pushFinding = (field, url, hostname, reason) => {
+    const dedupeKey = `${field}|${reason}|${url}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    findings.push({
+      id: 'SSRF_UPSTREAM_BASE_URL',
+      severity: 'high',
+      field,
+      url,
+      hostname,
+      reason,
+      message: `Upstream base URL in ${field} (${url}) targets blocked SSRF/unsafe destination (${reason}).`,
+      remediation: 'Use a public HTTPS upstream origin. For intentional internal/dev testing in generated mcp-handler.mjs, explicitly opt in with ALLOW_PRIVATE_UPSTREAM=1.',
+    });
+  };
+
+  if (options.baseUrl && typeof options.baseUrl === 'string') {
+    const url = options.baseUrl.trim();
+    const res = evaluateUpstreamUrlReason(url);
+    if (res) pushFinding('options.baseUrl', url, res.hostname, res.reason);
+  }
+
+  if (Array.isArray(safeSpec.servers)) {
+    for (let i = 0; i < safeSpec.servers.length; i += 1) {
+      const serverObj = safeSpec.servers[i];
+      if (!serverObj || typeof serverObj !== 'object') continue;
+
+      const resolved = resolveServerTemplateUrl(serverObj);
+      const urlRes = resolved ? evaluateUpstreamUrlReason(resolved) : null;
+      if (urlRes) {
+        pushFinding(`servers[${i}].url`, resolved, urlRes.hostname, urlRes.reason);
+      }
+
+      if (serverObj.variables && typeof serverObj.variables === 'object') {
+        for (const [varName, varDef] of Object.entries(serverObj.variables)) {
+          if (!varDef || typeof varDef !== 'object') continue;
+
+          if (varDef.default !== undefined && varDef.default !== null) {
+            const defField = `servers[${i}].variables.${varName}.default`;
+            const defVal = String(varDef.default).trim();
+            const defStandalone = evaluateServerVariableValueReason(defVal);
+            if (defStandalone) {
+              // Avoid duplicating when servers[i].url already reported the exact same reason for this default
+              if (!urlRes || urlRes.reason !== defStandalone.reason) {
+                pushFinding(defField, defVal, defStandalone.hostname, defStandalone.reason);
+              }
+            } else if (typeof serverObj.url === 'string' && serverObj.url.includes(`{${varName}}`)) {
+              const subUrl = resolveServerTemplateUrl(serverObj, { [varName]: defVal });
+              const subRes = evaluateUpstreamUrlReason(subUrl);
+              if (subRes && (!urlRes || urlRes.reason !== subRes.reason)) {
+                pushFinding(defField, subUrl, subRes.hostname, subRes.reason);
+              }
+            }
+          }
+
+          if (Array.isArray(varDef.enum)) {
+            for (let j = 0; j < varDef.enum.length; j += 1) {
+              const enumVal = String(varDef.enum[j] ?? '').trim();
+              if (!enumVal) continue;
+              const enumField = `servers[${i}].variables.${varName}.enum[${j}]`;
+              const subUrl = typeof serverObj.url === 'string' && serverObj.url.includes(`{${varName}}`)
+                ? resolveServerTemplateUrl(serverObj, { [varName]: enumVal })
+                : '';
+              const subRes = subUrl ? evaluateUpstreamUrlReason(subUrl) : null;
+              if (subRes) {
+                pushFinding(enumField, subUrl, subRes.hostname, subRes.reason);
+              } else {
+                const standaloneRes = evaluateServerVariableValueReason(enumVal);
+                if (standaloneRes) {
+                  pushFinding(enumField, enumVal, standaloneRes.hostname, standaloneRes.reason);
+                }
+              }
+            }
+          }
+        }
       }
     }
-
-    if (reason) {
-      findings.push({
-        id: 'SSRF_UPSTREAM_BASE_URL',
-        severity: 'high',
-        field,
-        url,
-        hostname: normalizeSsrfHostInput(auth.host || url) || auth.host || url,
-        reason,
-        message: `Upstream base URL in ${field} (${url}) targets blocked SSRF/unsafe destination (${reason}).`,
-        remediation: 'Use a public HTTPS upstream origin. For intentional internal/dev testing in generated mcp-handler.mjs, explicitly opt in with ALLOW_PRIVATE_UPSTREAM=1.',
-      });
-    }
   }
+
   return findings;
 }
 
@@ -727,6 +871,8 @@ export function resolveSchema(schema, rootSpec, options = {}) {
       }
     } else if (key === 'items' && val && typeof val === 'object' && !Array.isArray(val)) {
       out.items = resolveSchema(val, rootSpec, { warnings, visited, depth: depth + 1 });
+    } else if (key === 'prefixItems' && Array.isArray(val)) {
+      out.prefixItems = val.map((item) => resolveSchema(item, rootSpec, { warnings, visited, depth: depth + 1 }));
     } else if ((key === 'oneOf' || key === 'anyOf') && Array.isArray(val)) {
       out[key] = val.map((branch) => resolveSchema(branch, rootSpec, { warnings, visited, depth: depth + 1 }));
     } else if (key === 'additionalProperties' && val && typeof val === 'object' && !Array.isArray(val)) {
@@ -768,63 +914,216 @@ export function sanitizeToolName(method, pathStr, operationId, usedNames = new S
 }
 
 /**
- * Infer MCP safety annotations from HTTP method, route path, and metadata.
+ * Infer MCP 2025-03-26 safety annotations from HTTP method, route path, and metadata.
+ * Preserves defaults while honoring explicit boolean `x-mcp-annotations` overrides when present.
  */
 export function inferAnnotations(method, operation, pathStr, toolName) {
-  const upper = method.toUpperCase();
-  const signalText = `${toolName} ${pathStr} ${operation.operationId || ''} ${operation.summary || ''}`;
+  const upper = String(method || '').toUpperCase();
+  const op = operation && typeof operation === 'object' ? operation : {};
+  const safePath = String(pathStr || '');
+  const safeTool = String(toolName || '');
+  const normalizeWords = (s) => String(s || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+  const signalText = normalizeWords(`${safeTool} ${safePath} ${op.operationId || ''} ${op.summary || ''}`);
   const isDestructiveVerb = DESTRUCTIVE_VERBS.test(signalText);
 
-  if (upper === 'GET' || upper === 'HEAD') {
-    return {
+  let inferred;
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') {
+    inferred = {
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: true,
     };
-  }
-  if (upper === 'DELETE') {
-    return {
+  } else if (upper === 'DELETE') {
+    inferred = {
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     };
-  }
-  if (upper === 'PUT') {
-    return {
+  } else if (upper === 'PUT') {
+    inferred = {
       readOnlyHint: false,
       destructiveHint: isDestructiveVerb,
       idempotentHint: true,
       openWorldHint: true,
     };
-  }
-  if (upper === 'PATCH') {
-    return {
+  } else if (upper === 'PATCH') {
+    inferred = {
       readOnlyHint: false,
       destructiveHint: isDestructiveVerb,
       idempotentHint: true,
       openWorldHint: true,
     };
-  }
-  // POST
-  const isReadLikePost = /\b(search|query|list|lookup|preview|check|validate|verify|estimate)\b/i.test(
-    `${operation.operationId || ''} ${pathStr}`
-  ) && !isDestructiveVerb;
+  } else {
+    // POST (and any other non-standard HTTP verb)
+    const isReadLikePost = /\b(search|query|list|lookup|preview|check|validate|verify|estimate)\b/i.test(
+      normalizeWords(`${op.operationId || ''} ${safePath}`)
+    ) && !isDestructiveVerb;
 
-  if (isReadLikePost) {
-    return {
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: IDEMPOTENT_VERBS.test(toolName),
-      openWorldHint: true,
-    };
+    if (isReadLikePost) {
+      inferred = {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: IDEMPOTENT_VERBS.test(normalizeWords(safeTool)),
+        openWorldHint: true,
+      };
+    } else {
+      inferred = {
+        readOnlyHint: false,
+        destructiveHint: isDestructiveVerb,
+        idempotentHint: false,
+        openWorldHint: true,
+      };
+    }
   }
+
+  const overrides = op['x-mcp-annotations'];
+  if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
+    for (const key of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) {
+      if (typeof overrides[key] === 'boolean') {
+        inferred[key] = overrides[key];
+      }
+    }
+  }
+  return inferred;
+}
+
+/**
+ * Deterministically estimate token count from a string or JSON-serializable value
+ * using the standard ~4 characters/token heuristic (zero-dependency, offline).
+ */
+export function estimateTokens(value) {
+  if (value === null || value === undefined) return 0;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!text) return 0;
+  return Math.ceil(text.length / 4);
+}
+
+function measureSchemaDepth(schema, depth = 0) {
+  if (!schema || typeof schema !== 'object' || depth >= MAX_REF_DEPTH) return depth;
+  let maxDepth = depth;
+  if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+    for (const child of Object.values(schema.properties)) {
+      maxDepth = Math.max(maxDepth, measureSchemaDepth(child, depth + 1));
+    }
+  }
+  if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+    maxDepth = Math.max(maxDepth, measureSchemaDepth(schema.items, depth + 1));
+  }
+  if (Array.isArray(schema.prefixItems)) {
+    for (const child of schema.prefixItems) {
+      maxDepth = Math.max(maxDepth, measureSchemaDepth(child, depth + 1));
+    }
+  }
+  for (const key of ['oneOf', 'anyOf', 'allOf']) {
+    if (Array.isArray(schema[key])) {
+      for (const branch of schema[key]) {
+        maxDepth = Math.max(maxDepth, measureSchemaDepth(branch, depth + 1));
+      }
+    }
+  }
+  if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+    maxDepth = Math.max(maxDepth, measureSchemaDepth(schema.additionalProperties, depth + 1));
+  }
+  return maxDepth;
+}
+
+/**
+ * Estimate MCP tool description & JSON Schema token budget deterministically.
+ * Accepts an array of MCP tools, a single tool object, or a raw JSON Schema object.
+ */
+export function estimateSchemaTokenBudget(toolsOrSchema, options = {}) {
+  const perToolWarnTokens =
+    Number.isFinite(options.perToolWarnTokens) && options.perToolWarnTokens > 0
+      ? Math.floor(options.perToolWarnTokens)
+      : DEFAULT_TOKEN_BUDGET_THRESHOLDS.perToolWarnTokens;
+  const totalWarnTokens =
+    Number.isFinite(options.totalWarnTokens) && options.totalWarnTokens > 0
+      ? Math.floor(options.totalWarnTokens)
+      : DEFAULT_TOKEN_BUDGET_THRESHOLDS.totalWarnTokens;
+
+  let list;
+  if (Array.isArray(toolsOrSchema)) {
+    list = toolsOrSchema;
+  } else if (toolsOrSchema && typeof toolsOrSchema === 'object') {
+    if (toolsOrSchema.inputSchema && typeof toolsOrSchema.inputSchema === 'object') {
+      list = [toolsOrSchema];
+    } else {
+      list = [{
+        name: toolsOrSchema.title || 'schema',
+        description: toolsOrSchema.description || '',
+        inputSchema: toolsOrSchema,
+      }];
+    }
+  } else {
+    list = [];
+  }
+
+  let totalTokens = 0;
+  let descriptionTokens = 0;
+  let schemaTokens = 0;
+  let maxToolTokens = 0;
+  let maxToolName = null;
+  const toolReports = [];
+
+  for (const tool of list) {
+    if (!tool || typeof tool !== 'object') continue;
+    const name = String(tool.name || 'unnamed_tool');
+    const description = typeof tool.description === 'string' ? tool.description : '';
+    const inputSchema = tool.inputSchema && typeof tool.inputSchema === 'object' ? tool.inputSchema : { type: 'object' };
+    const nameTok = estimateTokens(name);
+    const descTok = estimateTokens(description);
+    const schemaTok = estimateTokens(inputSchema);
+    const annotationsTok = tool.annotations ? estimateTokens(tool.annotations) : 0;
+    const toolTotal = nameTok + descTok + schemaTok + annotationsTok;
+    const propertyCount =
+      inputSchema.properties && typeof inputSchema.properties === 'object' && !Array.isArray(inputSchema.properties)
+        ? Object.keys(inputSchema.properties).length
+        : 0;
+    const requiredCount = Array.isArray(inputSchema.required) ? inputSchema.required.length : 0;
+    const schemaDepth = measureSchemaDepth(inputSchema, 0);
+
+    descriptionTokens += descTok;
+    schemaTokens += schemaTok;
+    totalTokens += toolTotal;
+
+    if (toolTotal > maxToolTokens) {
+      maxToolTokens = toolTotal;
+      maxToolName = name;
+    }
+
+    toolReports.push({
+      name,
+      totalTokens: toolTotal,
+      nameTokens: nameTok,
+      descriptionTokens: descTok,
+      schemaTokens: schemaTok,
+      annotationsTokens: annotationsTok,
+      propertyCount,
+      requiredCount,
+      schemaDepth,
+      overBudget: toolTotal > perToolWarnTokens,
+    });
+  }
+
+  const toolCount = toolReports.length;
+  const overBudgetTools = toolReports.filter((t) => t.overBudget).map((t) => t.name);
+  const totalOverBudget = totalTokens > totalWarnTokens;
+
   return {
-    readOnlyHint: false,
-    destructiveHint: isDestructiveVerb,
-    idempotentHint: false,
-    openWorldHint: true,
+    toolCount,
+    totalTokens,
+    descriptionTokens,
+    schemaTokens,
+    averageTokensPerTool: toolCount > 0 ? Math.round(totalTokens / toolCount) : 0,
+    maxToolTokens,
+    maxToolName,
+    overBudget: totalOverBudget || overBudgetTools.length > 0,
+    totalOverBudget,
+    overBudgetTools,
+    thresholds: { perToolWarnTokens, totalWarnTokens },
+    tools: toolReports,
   };
 }
 
@@ -857,7 +1156,9 @@ export function jsonSchemaToZod(schema, indentLevel = 0, depth = 0) {
 
   let expr;
 
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+  if (Object.prototype.hasOwnProperty.call(schema, 'const')) {
+    expr = `z.literal(${JSON.stringify(schema.const)})`;
+  } else if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     const allStrings = schema.enum.every((v) => typeof v === 'string');
     if (allStrings && schema.enum.length === 1) {
       expr = `z.literal(${JSON.stringify(schema.enum[0])})`;
@@ -873,10 +1174,14 @@ export function jsonSchemaToZod(schema, indentLevel = 0, depth = 0) {
   } else if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
     const branches = schema.anyOf.map((b) => jsonSchemaToZod(b, indentLevel, depth + 1));
     expr = branches.length === 1 ? branches[0] : `z.union([${branches.join(', ')}])`;
+  } else if (Array.isArray(schema.type) && schema.type.filter((t) => t !== 'null').length > 1) {
+    const nonNullTypes = schema.type.filter((t) => t !== 'null');
+    const branches = nonNullTypes.map((t) => jsonSchemaToZod({ ...schema, type: t, description: undefined, default: undefined, nullable: false }, indentLevel, depth + 1));
+    expr = `z.union([${branches.join(', ')}])`;
   } else {
     const schemaType = Array.isArray(schema.type)
-      ? schema.type.find((t) => t !== 'null') || 'string'
-      : schema.type || (schema.properties ? 'object' : schema.items ? 'array' : 'unknown');
+      ? schema.type.find((t) => t !== 'null') || 'null'
+      : schema.type || (schema.properties ? 'object' : schema.items || schema.prefixItems ? 'array' : 'unknown');
 
     if (schemaType === 'string') {
       expr = 'z.string()';
@@ -897,18 +1202,27 @@ export function jsonSchemaToZod(schema, indentLevel = 0, depth = 0) {
     } else if (schemaType === 'integer') {
       expr = 'z.number().int()';
       if (typeof schema.minimum === 'number') expr += `.min(${schema.minimum})`;
+      if (typeof schema.exclusiveMinimum === 'number') expr += `.gt(${schema.exclusiveMinimum})`;
       if (typeof schema.maximum === 'number') expr += `.max(${schema.maximum})`;
+      if (typeof schema.exclusiveMaximum === 'number') expr += `.lt(${schema.exclusiveMaximum})`;
     } else if (schemaType === 'number') {
       expr = 'z.number()';
       if (typeof schema.minimum === 'number') expr += `.min(${schema.minimum})`;
+      if (typeof schema.exclusiveMinimum === 'number') expr += `.gt(${schema.exclusiveMinimum})`;
       if (typeof schema.maximum === 'number') expr += `.max(${schema.maximum})`;
+      if (typeof schema.exclusiveMaximum === 'number') expr += `.lt(${schema.exclusiveMaximum})`;
     } else if (schemaType === 'boolean') {
       expr = 'z.boolean()';
     } else if (schemaType === 'array') {
-      const itemExpr = jsonSchemaToZod(schema.items || {}, indentLevel, depth + 1);
-      expr = `z.array(${itemExpr})`;
-      if (typeof schema.minItems === 'number') expr += `.min(${schema.minItems})`;
-      if (typeof schema.maxItems === 'number') expr += `.max(${schema.maxItems})`;
+      if (Array.isArray(schema.prefixItems) && schema.prefixItems.length > 0) {
+        const tupleItems = schema.prefixItems.map((item) => jsonSchemaToZod(item, indentLevel, depth + 1));
+        expr = `z.tuple([${tupleItems.join(', ')}])`;
+      } else {
+        const itemExpr = jsonSchemaToZod(schema.items || {}, indentLevel, depth + 1);
+        expr = `z.array(${itemExpr})`;
+        if (typeof schema.minItems === 'number') expr += `.min(${schema.minItems})`;
+        if (typeof schema.maxItems === 'number') expr += `.max(${schema.maxItems})`;
+      }
     } else if (schemaType === 'object') {
       const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
       if (props && Object.keys(props).length > 0) {
@@ -1029,12 +1343,12 @@ function generateZodTs(info, tools) {
 /**
  * Generate a minimal zero-dependency Node 22 Streamable HTTP `/mcp` handler scaffold.
  */
-function generateMcpHandlerMjs(info, tools) {
+function generateMcpHandlerMjs(info, tools, protocolVersion = DEFAULT_PROTOCOL_VERSION) {
   const embeddedConfig = JSON.stringify({
     name: info.serverName,
     version: info.version,
     baseUrl: info.baseUrl,
-    protocolVersion: '2026-06-18',
+    protocolVersion: typeof protocolVersion === 'string' && protocolVersion.trim() ? protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION,
     tools: tools.map((t) => ({
       name: t.name,
       description: t.description,
@@ -1710,6 +2024,20 @@ export function convertOpenApiToMcp(specInput, options = {}) {
     }
   }
 
+  const tokenBudget = estimateSchemaTokenBudget(tools, options.tokenBudget);
+  if (tokenBudget.overBudget) {
+    advisories.push({
+      id: 'TOKEN_BUDGET_EXCEEDED',
+      severity: 'medium',
+      totalTokens: tokenBudget.totalTokens,
+      perToolWarnTokens: tokenBudget.thresholds.perToolWarnTokens,
+      totalWarnTokens: tokenBudget.thresholds.totalWarnTokens,
+      overBudgetTools: tokenBudget.overBudgetTools,
+      message: `Estimated MCP tool token budget (${tokenBudget.totalTokens} tokens across ${tokenBudget.toolCount} tool(s)) exceeds configured threshold (total ${tokenBudget.thresholds.totalWarnTokens}, per-tool ${tokenBudget.thresholds.perToolWarnTokens}${tokenBudget.overBudgetTools.length > 0 ? `; heavy tools: ${tokenBudget.overBudgetTools.join(', ')}` : ''}).`,
+      remediation: 'Trim verbose tool descriptions, remove unused optional properties, or split large OpenAPI specs into focused MCP servers.',
+    });
+  }
+
   const toolsPayload = {
     server: info.serverName,
     version: info.version,
@@ -1720,7 +2048,7 @@ export function convertOpenApiToMcp(specInput, options = {}) {
 
   const toolsJson = JSON.stringify(toolsPayload, null, 2);
   const zodTs = generateZodTs(info, tools);
-  const mcpHandlerMjs = generateMcpHandlerMjs(info, tools);
+  const mcpHandlerMjs = generateMcpHandlerMjs(info, tools, options.protocolVersion);
 
   return {
     info,
@@ -1730,6 +2058,7 @@ export function convertOpenApiToMcp(specInput, options = {}) {
     mcpHandlerMjs,
     warnings,
     advisories,
+    tokenBudget,
     stats: {
       totalOperations,
       exportedTools: tools.length,
@@ -1737,6 +2066,7 @@ export function convertOpenApiToMcp(specInput, options = {}) {
       mutatingCount,
       destructiveCount,
       dryRunGuardedCount,
+      estimatedTokens: tokenBudget.totalTokens,
     },
   };
 }

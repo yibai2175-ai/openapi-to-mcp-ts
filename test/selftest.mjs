@@ -11,14 +11,22 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  auditUpstreamBaseUrls,
   classifyBlockedSsrfHost,
   convertOpenApiToMcp,
+  DEFAULT_PROTOCOL_VERSION,
   detectBuriedNormativeConstraints,
+  estimateSchemaTokenBudget,
+  estimateTokens,
   formatToolInventoryMarkdown,
+  inferAnnotations,
+  jsonSchemaToZod,
   NORMATIVE_CLAUSE_RE,
   parseSimpleYaml,
-  sanitizeToolName,
+  resolveSchema,
   runSelfTest,
+  sanitizeToolName,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
 } from '../src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1014,6 +1022,529 @@ await test('32. Generated buildUpstreamUrl blocks SSRF hosts by default and hono
     else process.env.ALLOW_PRIVATE_UPSTREAM = prev;
     cleanup();
   }
+});
+
+await test('33. SUPPORTED_MCP_PROTOCOL_VERSIONS includes 2025-03-26 and preserves 2026-06-18 default', () => {
+  assert.equal(DEFAULT_PROTOCOL_VERSION, '2026-06-18');
+  assert.ok(Array.isArray(SUPPORTED_MCP_PROTOCOL_VERSIONS));
+  assert.ok(Object.isFrozen(SUPPORTED_MCP_PROTOCOL_VERSIONS));
+  assert.ok(SUPPORTED_MCP_PROTOCOL_VERSIONS.includes('2025-03-26'));
+  assert.ok(SUPPORTED_MCP_PROTOCOL_VERSIONS.includes('2026-06-18'));
+});
+
+await test('34. convertOpenApiToMcp supports additive protocolVersion option (2025-03-26) in generated handler', async () => {
+  const spec = {
+    openapi: '3.1.0',
+    info: { title: 'Compat API', version: '1.0.0' },
+    paths: { '/ping': { get: { operationId: 'ping' } } },
+  };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openapi-mcp-proto-'));
+  try {
+    const out2025 = convertOpenApiToMcp(spec, { protocolVersion: '2025-03-26' });
+    const handlerPath = path.join(tmpDir, 'handler-2025.mjs');
+    fs.writeFileSync(handlerPath, out2025.mcpHandlerMjs, 'utf8');
+    const mod = await import(`${pathToFileURL(handlerPath).href}?t=${Date.now()}`);
+    const init = await mod.dispatchJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+    assert.equal(init.body.result.protocolVersion, '2025-03-26');
+
+    const outDefault = convertOpenApiToMcp(spec);
+    const defPath = path.join(tmpDir, 'handler-default.mjs');
+    fs.writeFileSync(defPath, outDefault.mcpHandlerMjs, 'utf8');
+    const modDef = await import(`${pathToFileURL(defPath).href}?t=${Date.now()}`);
+    const initDef = await modDef.dispatchJsonRpc({ jsonrpc: '2.0', id: 2, method: 'initialize' });
+    assert.equal(initDef.body.result.protocolVersion, '2026-06-18');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test('35. inferAnnotations classifies GET, HEAD, and OPTIONS as read-only and idempotent', () => {
+  for (const method of ['GET', 'get', 'HEAD', 'head', 'OPTIONS', 'options']) {
+    assert.deepEqual(inferAnnotations(method, { summary: 'Delete preview' }, '/items', 'check_items'), {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    });
+  }
+});
+
+await test('36. inferAnnotations classifies DELETE as destructive/idempotent and PUT as idempotent', () => {
+  assert.deepEqual(inferAnnotations('DELETE', { operationId: 'deleteUser' }, '/users/{id}', 'delete_user'), {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(inferAnnotations('PUT', { operationId: 'replaceConfig' }, '/config', 'replace_config'), {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(inferAnnotations('PUT', { operationId: 'wipeConfig' }, '/config', 'wipe_config'), {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+});
+
+await test('37. inferAnnotations handles PATCH, read-like POST, mutating POST, and null/undefined operation', () => {
+  assert.deepEqual(inferAnnotations('PATCH', { summary: 'Update profile' }, '/profile', 'update_profile'), {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(inferAnnotations('post', { operationId: 'searchDocs' }, '/docs/search', 'search_docs'), {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(inferAnnotations('POST', { operationId: 'sendEmail' }, '/mail', 'send_email'), {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+  assert.deepEqual(inferAnnotations('GET', null, null, null), {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+});
+
+await test('38. inferAnnotations honors explicit boolean x-mcp-annotations overrides safely', () => {
+  const ann = inferAnnotations(
+    'POST',
+    {
+      operationId: 'internalCompute',
+      'x-mcp-annotations': {
+        readOnlyHint: true,
+        openWorldHint: false,
+        destructiveHint: 'not-a-boolean',
+        extraUnknown: true,
+      },
+    },
+    '/compute',
+    'internal_compute'
+  );
+  assert.deepEqual(ann, {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  });
+});
+
+await test('39. estimateTokens computes deterministic 4-chars/token estimates', () => {
+  assert.equal(estimateTokens(null), 0);
+  assert.equal(estimateTokens(undefined), 0);
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens('abcd'), 1);
+  assert.equal(estimateTokens('abcde'), 2);
+  const obj = { a: 1, b: 'hello' };
+  assert.equal(estimateTokens(obj), Math.ceil(JSON.stringify(obj).length / 4));
+});
+
+await test('40. estimateSchemaTokenBudget accepts tool arrays, single tool, raw schema, and empty input', () => {
+  const empty = estimateSchemaTokenBudget([]);
+  assert.equal(empty.toolCount, 0);
+  assert.equal(empty.totalTokens, 0);
+  assert.equal(empty.averageTokensPerTool, 0);
+  assert.equal(empty.maxToolName, null);
+  assert.equal(empty.overBudget, false);
+
+  const nullRes = estimateSchemaTokenBudget(null);
+  assert.equal(nullRes.toolCount, 0);
+
+  const singleTool = {
+    name: 'get_item',
+    description: 'Fetch an item',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  };
+  const fromArray = estimateSchemaTokenBudget([singleTool]);
+  const fromSingle = estimateSchemaTokenBudget(singleTool);
+  assert.deepEqual(fromArray, fromSingle);
+
+  const fromRawSchema = estimateSchemaTokenBudget({
+    title: 'RawObj',
+    description: 'A standalone schema',
+    type: 'object',
+    properties: { flag: { type: 'boolean' } },
+  });
+  assert.equal(fromRawSchema.toolCount, 1);
+  assert.equal(fromRawSchema.tools[0].name, 'RawObj');
+  assert.equal(fromRawSchema.tools[0].propertyCount, 1);
+});
+
+await test('41. estimateSchemaTokenBudget measures propertyCount, requiredCount, and nested schemaDepth', () => {
+  const report = estimateSchemaTokenBudget([
+    {
+      name: 'nested_op',
+      description: 'Deeply nested schema test',
+      inputSchema: {
+        type: 'object',
+        required: ['items'],
+        properties: {
+          items: {
+            type: 'array',
+            items: {
+              oneOf: [
+                {
+                  type: 'object',
+                  properties: {
+                    pair: {
+                      type: 'array',
+                      prefixItems: [{ type: 'string' }, { type: 'number' }],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          meta: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+          },
+        },
+      },
+    },
+  ]);
+  const t = report.tools[0];
+  assert.equal(t.propertyCount, 2);
+  assert.equal(t.requiredCount, 1);
+  assert.equal(t.schemaDepth, 5);
+});
+
+await test('42. estimateSchemaTokenBudget flags overBudget on per-tool and total thresholds', () => {
+  const tools = [
+    { name: 'small_a', description: 'a'.repeat(40), inputSchema: { type: 'object' } },
+    { name: 'heavy_b', description: 'b'.repeat(400), inputSchema: { type: 'object', properties: { x: { type: 'string' } } } },
+  ];
+  const perToolHit = estimateSchemaTokenBudget(tools, { perToolWarnTokens: 80, totalWarnTokens: 10000 });
+  assert.equal(perToolHit.overBudget, true);
+  assert.equal(perToolHit.totalOverBudget, false);
+  assert.deepEqual(perToolHit.overBudgetTools, ['heavy_b']);
+  assert.equal(perToolHit.maxToolName, 'heavy_b');
+
+  const totalHit = estimateSchemaTokenBudget(tools, { perToolWarnTokens: 500, totalWarnTokens: 50 });
+  assert.equal(totalHit.overBudget, true);
+  assert.equal(totalHit.totalOverBudget, true);
+  assert.deepEqual(totalHit.overBudgetTools, []);
+});
+
+await test('43. convertOpenApiToMcp returns tokenBudget and emits TOKEN_BUDGET_EXCEEDED only when exceeded', () => {
+  const raw = fs.readFileSync(path.join(EXAMPLES, 'stripe-billing.json'), 'utf8');
+  const clean = convertOpenApiToMcp(raw, { dryRunGuard: true });
+  assert.ok(clean.tokenBudget);
+  assert.equal(clean.tokenBudget.toolCount, 5);
+  assert.equal(clean.stats.estimatedTokens, clean.tokenBudget.totalTokens);
+  assert.equal(clean.advisories.length, 0);
+
+  const tight = convertOpenApiToMcp(raw, {
+    dryRunGuard: true,
+    tokenBudget: { perToolWarnTokens: 100, totalWarnTokens: 200 },
+  });
+  const adv = tight.advisories.find((a) => a.id === 'TOKEN_BUDGET_EXCEEDED');
+  assert.ok(adv);
+  assert.equal(adv.severity, 'medium');
+  assert.equal(adv.totalTokens, tight.tokenBudget.totalTokens);
+  assert.ok(adv.overBudgetTools.length >= 1);
+});
+
+await test('44. CLI --json output includes additive tokenBudget summary', () => {
+  const jsonOut = execFileSync(
+    process.execPath,
+    [BIN, path.join(EXAMPLES, 'stripe-billing.json'), '--dry-run-guard', '--json'],
+    { encoding: 'utf8' }
+  );
+  const parsed = JSON.parse(jsonOut);
+  assert.ok(parsed.tokenBudget);
+  assert.equal(parsed.tokenBudget.toolCount, 5);
+  assert.equal(parsed.stats.estimatedTokens, parsed.tokenBudget.totalTokens);
+});
+
+await test('45. jsonSchemaToZod supports OpenAPI 3.1 const, exclusiveMin/Max, prefixItems & multi-type arrays', () => {
+  assert.equal(jsonSchemaToZod({ const: 'v1' }), 'z.literal("v1")');
+  assert.equal(jsonSchemaToZod({ const: 42 }), 'z.literal(42)');
+  assert.equal(jsonSchemaToZod({ type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 10 }), 'z.number().gt(0).lt(10)');
+  assert.equal(jsonSchemaToZod({ type: 'integer', exclusiveMinimum: 1 }), 'z.number().int().gt(1)');
+  assert.equal(
+    jsonSchemaToZod({ type: 'array', prefixItems: [{ type: 'string' }, { type: 'integer' }] }),
+    'z.tuple([z.string(), z.number().int()])'
+  );
+  assert.equal(
+    jsonSchemaToZod({ type: ['string', 'number', 'null'] }),
+    'z.union([z.string(), z.number()]).nullable()'
+  );
+  assert.equal(jsonSchemaToZod({ type: ['string', 'null'] }), 'z.string().nullable()');
+  // OpenAPI 3.0 boolean exclusiveMinimum must not break numeric handling
+  assert.equal(jsonSchemaToZod({ type: 'number', minimum: 0, exclusiveMinimum: true }), 'z.number().min(0)');
+});
+
+await test('46. resolveSchema resolves $ref inside OpenAPI 3.1 prefixItems tuples', () => {
+  const spec = {
+    components: {
+      schemas: {
+        Lat: { type: 'number', minimum: -90, maximum: 90 },
+        Lng: { type: 'number', minimum: -180, maximum: 180 },
+      },
+    },
+  };
+  const resolved = resolveSchema(
+    {
+      type: 'array',
+      prefixItems: [{ $ref: '#/components/schemas/Lat' }, { $ref: '#/components/schemas/Lng' }],
+    },
+    spec
+  );
+  assert.equal(
+    jsonSchemaToZod(resolved),
+    'z.tuple([z.number().min(-90).max(90), z.number().min(-180).max(180)])'
+  );
+});
+
+await test('47. classifyBlockedSsrfHost blocks RFC 8215 NAT64 local-use and IPv6 zone IDs on non-link-local targets', () => {
+  assert.equal(classifyBlockedSsrfHost('64:ff9b:1::1'), 'nat64-local-rfc8215');
+  assert.equal(classifyBlockedSsrfHost('http://[64:ff9b:1:cafe::1]/api'), 'nat64-local-rfc8215');
+  assert.equal(classifyBlockedSsrfHost('2001:db8::1%eth0'), 'ipv6-zone-id');
+  assert.equal(classifyBlockedSsrfHost('https://[2001:db8::1%25eth0]/api'), 'ipv6-zone-id');
+  assert.equal(classifyBlockedSsrfHost('::1%eth0'), 'ipv6-zone-id');
+  assert.equal(classifyBlockedSsrfHost('[::ffff:1.1.1.1%eth0]'), 'ipv6-zone-id');
+  assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101%eth0]'), 'ipv6-zone-id');
+  // Link-local zone ID still reports ipv6-link-local
+  assert.equal(classifyBlockedSsrfHost('fe80::1%eth0'), 'ipv6-link-local');
+});
+
+await test('48. auditUpstreamBaseUrls catches unsafe SSRF/IMDS/private/zone-ID values in servers[].variables.*.enum', () => {
+  const spec = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: 'https://{host}/v1',
+        variables: {
+          host: {
+            default: 'api.example.com',
+            enum: [
+              'api.example.com',
+              '169.254.169.254',
+              'metadata.google.internal',
+              'instance-data.ec2.internal',
+              '10.0.0.1',
+              '172.16.0.1',
+              '192.168.1.10',
+              '100.64.0.1',
+              '[64:ff9b::10.0.0.1]',
+              '[fe80::1%eth0]',
+              '[2001:db8::1%25lo0]',
+            ],
+          },
+        },
+      },
+    ],
+  };
+  const findings = auditUpstreamBaseUrls(spec);
+  assert.equal(findings.length, 10);
+  const byField = new Map(findings.map((f) => [f.field, f.reason]));
+  assert.equal(byField.get('servers[0].variables.host.enum[1]'), 'imds-link-local');
+  assert.equal(byField.get('servers[0].variables.host.enum[2]'), 'cloud-metadata-host');
+  assert.equal(byField.get('servers[0].variables.host.enum[3]'), 'cloud-metadata-host');
+  assert.equal(byField.get('servers[0].variables.host.enum[4]'), 'rfc1918-private');
+  assert.equal(byField.get('servers[0].variables.host.enum[5]'), 'rfc1918-private');
+  assert.equal(byField.get('servers[0].variables.host.enum[6]'), 'rfc1918-private');
+  assert.equal(byField.get('servers[0].variables.host.enum[7]'), 'cgnat-rfc6598');
+  assert.equal(byField.get('servers[0].variables.host.enum[8]'), 'nat64-rfc6052:rfc1918-private');
+  assert.equal(byField.get('servers[0].variables.host.enum[9]'), 'ipv6-link-local');
+  assert.equal(byField.get('servers[0].variables.host.enum[10]'), 'ipv6-zone-id');
+});
+
+await test('49. auditUpstreamBaseUrls catches non-http(s) schemes in servers[].variables.*.default/enum and bare schemes', () => {
+  const spec = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: '{scheme}://api.example.com/v1',
+        variables: {
+          scheme: {
+            default: 'ftp',
+            enum: ['https', 'http', 'file', 'gopher', 'ws'],
+          },
+        },
+      },
+      { url: 'javascript:alert(1)' },
+      { url: 'data:text/plain;base64,SGVsbG8=' },
+    ],
+  };
+  const findings = auditUpstreamBaseUrls(spec);
+  const byField = new Map(findings.map((f) => [f.field, f.reason]));
+  assert.equal(byField.get('servers[0].url'), 'non-http-scheme:ftp');
+  assert.equal(byField.get('servers[0].variables.scheme.enum[2]'), 'non-http-scheme:file');
+  assert.equal(byField.get('servers[0].variables.scheme.enum[3]'), 'non-http-scheme:gopher');
+  assert.equal(byField.get('servers[0].variables.scheme.enum[4]'), 'non-http-scheme:ws');
+  assert.equal(byField.get('servers[1].url'), 'non-http-scheme:javascript');
+  assert.equal(byField.get('servers[2].url'), 'non-http-scheme:data');
+});
+
+await test('50. auditUpstreamBaseUrls catches @ userinfo injection in servers[].variables.*.default/enum', () => {
+  const spec = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: 'https://{host}/v1',
+        variables: {
+          host: {
+            default: 'user:pass@api.example.com',
+            enum: ['api.example.com', 'api.example.com@169.254.169.254'],
+          },
+        },
+      },
+      {
+        url: 'https://api.example.com/v1',
+        variables: {
+          unusedCred: { default: 'admin:secret@10.0.0.5' },
+        },
+      },
+    ],
+  };
+  const findings = auditUpstreamBaseUrls(spec);
+  const byField = new Map(findings.map((f) => [f.field, f.reason]));
+  assert.equal(byField.get('servers[0].url'), 'credentialed-authority');
+  assert.equal(byField.get('servers[0].variables.host.enum[1]'), 'imds-link-local');
+  assert.equal(byField.get('servers[1].variables.unusedCred.default'), 'rfc1918-private');
+});
+
+await test('51. auditUpstreamBaseUrls checks subdomain/unused variables without false positives on harmless tokens', () => {
+  const safeSpec = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: 'https://{env}.example.com:{port}/{version}',
+        variables: {
+          env: { default: 'api', enum: ['api', 'staging', 'prod'] },
+          port: { default: '443', enum: ['443', '8080', '0'] },
+          version: { default: 'v1', enum: ['v1', 'v2'] },
+        },
+      },
+    ],
+  };
+  assert.deepEqual(auditUpstreamBaseUrls(safeSpec), []);
+
+  const riskySubdomain = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: 'https://{sub}.example.com/v1',
+        variables: {
+          sub: { default: '169.254.169.254', enum: ['api', 'metadata.google.internal', '192.168.0.1'] },
+          unused: { default: 'instance-data.ec2.internal', enum: ['100.64.0.10'] },
+        },
+      },
+    ],
+  };
+  const findings = auditUpstreamBaseUrls(riskySubdomain);
+  const byField = new Map(findings.map((f) => [f.field, f.reason]));
+  assert.equal(byField.get('servers[0].variables.sub.default'), 'imds-link-local');
+  assert.equal(byField.get('servers[0].variables.sub.enum[1]'), 'cloud-metadata-host');
+  assert.equal(byField.get('servers[0].variables.sub.enum[2]'), 'rfc1918-private');
+  assert.equal(byField.get('servers[0].variables.unused.default'), 'cloud-metadata-host');
+  assert.equal(byField.get('servers[0].variables.unused.enum[0]'), 'cgnat-rfc6598');
+});
+
+await test('52. auditUpstreamBaseUrls deduplicates matching default findings and tolerates null/malformed inputs', () => {
+  assert.deepEqual(auditUpstreamBaseUrls(null), []);
+  assert.deepEqual(auditUpstreamBaseUrls({}), []);
+  assert.deepEqual(auditUpstreamBaseUrls({ servers: [null, 'bad', { url: 123, variables: null }] }), []);
+
+  const spec = {
+    openapi: '3.1.0',
+    servers: [
+      {
+        url: 'https://{host}/api',
+        variables: { host: { default: '169.254.169.254' } },
+      },
+    ],
+  };
+  const findings = auditUpstreamBaseUrls(spec);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].field, 'servers[0].url');
+  assert.equal(findings[0].reason, 'imds-link-local');
+});
+
+await test('53. Generated buildUpstreamUrl rejects RFC 8215 NAT64 local-use and non-link-local IPv6 zone IDs', async () => {
+  const { mod, cleanup } = await loadGeneratedHandlerModule();
+  try {
+    assert.throws(
+      () => mod.buildUpstreamUrl('https://[64:ff9b:1::1]/api', '/v1/ping'),
+      /nat64-local-rfc8215/
+    );
+    assert.throws(
+      () => mod.buildUpstreamUrl('https://[2001:db8::1%25eth0]/api', '/v1/ping'),
+      /ipv6-zone-id/
+    );
+    assert.throws(
+      () => mod.buildUpstreamUrl('https://[::1%eth0]/api', '/v1/ping'),
+      /ipv6-zone-id/
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+await test('54. Repeated OpenAPI 3.1 conversions produce byte-identical deterministic outputs', () => {
+  const spec = {
+    openapi: '3.1.0',
+    info: { title: 'Determinism API', version: '1.0.0' },
+    servers: [
+      {
+        url: 'https://{host}/v1',
+        variables: {
+          host: { default: 'api.example.com', enum: ['api.example.com', 'eu.api.example.com'] },
+        },
+      },
+    ],
+    paths: {
+      '/coords': {
+        post: {
+          operationId: 'recordCoords',
+          summary: 'Record a coordinate pair',
+          'x-mcp-annotations': { openWorldHint: false },
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['version', 'point'],
+                  properties: {
+                    version: { const: 'v1' },
+                    point: {
+                      type: 'array',
+                      prefixItems: [
+                        { type: 'number', exclusiveMinimum: -90, exclusiveMaximum: 90 },
+                        { type: 'number', exclusiveMinimum: -180, exclusiveMaximum: 180 },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const a = convertOpenApiToMcp(spec, { dryRunGuard: true, protocolVersion: '2025-03-26' });
+  const b = convertOpenApiToMcp(spec, { dryRunGuard: true, protocolVersion: '2025-03-26' });
+  assert.equal(a.toolsJson, b.toolsJson);
+  assert.equal(a.zodTs, b.zodTs);
+  assert.equal(a.mcpHandlerMjs, b.mcpHandlerMjs);
+  assert.deepEqual(a.tokenBudget, b.tokenBudget);
+  assert.deepEqual(a.advisories, []);
 });
 
 console.log(`\nTest summary: ${passed} passed, ${failed} failed`);
